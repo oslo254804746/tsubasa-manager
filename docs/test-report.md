@@ -1,8 +1,8 @@
 # Tsubasa Manager 测试与验收报告
 
 测试日期：2026-12-22  
-测试环境：Linux x86_64 (`go 1.26.0` / `node v22.23.5`)  
-外部验证引擎：官方 `yamabiko 310.29`（经 `SHA256SUMS-310.29` 校验）、`tsubasa v1.310.29`（独立临时回环出口 `testexit`）、`mihomo v1.19.35`、`sing-box v1.14.10`
+测试环境：Linux x86_64 (`go 1.26.0` / `node v22.23.5`) 与原生 Windows AMD64 (`go 1.26.0` / `node v22.22.2`)  
+外部验证引擎：官方 `yamabiko 310.29`（经 `SHA256SUMS-310.29` 校验）、`tsubasa v310.29`（回环出口 `testexit` + 真实公网新加坡 VPS `tsubasa-tun 310.29`）、`mihomo v1.19.35`、Clash Verge Rev、`sing-box v1.14.10`
 
 ---
 
@@ -21,7 +21,7 @@
 
 ---
 
-## 2. 真实端到端集成测试（隔离目录与端口）
+## 2. 真实端到端集成测试（Linux 隔离目录与端口）
 
 使用临时目录 `/tmp/tsubasa-e2e/`（测试完成后已清理，未修改本仓库 `go.mod`）运行真实 `yamabiko 310.29`、`tsubasa v1.310.29` 回环出口、`mihomo v1.19.35` 和 `sing-box v1.14.10`，17 项全部通过：
 
@@ -47,13 +47,23 @@
 
 ---
 
-## 3. 前端构建与 Web UI 验证
+## 3. 原生 Windows 实机冒烟与真实跨境公网联调（Clash Verge Rev）
 
-- **类型检查与构建**：`cd web && npm run build`（`vue-tsc --noEmit && vite build`）通过，零错误，产物内嵌至 `internal/webembed/dist/`。
-- **实时浏览器验证**：
-  - 使用内建浏览器访问 `http://127.0.0.1:18280`，确认自动跳转至 `/setup`（`初始化 Tsubasa Manager`），以及初始化后跳转 `/login`（`1280×712`），布局清晰、中文排版正常、无重叠或截断、错误提示 Toast 正常。
-  - **环境限制说明**：在远程浏览器沙盒中，自动化提交密码表单的 `POST /api/v1/auth/setup` 与 `POST /api/v1/auth/login` 被外部浏览器沙盒代理返回 `HTTP 403 Forbidden`（已通过源码检索确认本项目及 `chi/v5` 均未产生任何 `403` 响应，且使用 `curl` 携带完整 `Origin` / `Referer` / `Sec-Fetch-*` 浏览器请求头调用两接口均返回 `HTTP/1.1 200 OK`）。因此受沙盒限制，登录后 9 个视图的浏览器交互截图未在沙盒浏览器内完成。
-- **全路由与接口实测补充**：使用 Bearer Token 对运行中服务全部 9 个前端路由（`/`、`/nodes`、`/subscriptions`、`/distribution`、`/monitor`、`/devices`、`/engine`、`/logs`、`/settings`）、全部核心管理 API 及 6 种导出预览格式（`clash`、`mihomo`、`provider`、`verge`、`v2ray`、`singbox`）逐一验证，全部返回 `HTTP 200 OK`。
+在原生 Windows AMD64 桌面主机上编译并运行 `tsubasa-manager.exe`，对接部署在真实公网新加坡轻量 VPS（Ubuntu 26.04.1 LTS x86_64）的官方 `tsubasa-tun 310.29`（UDP `15300`，`gateway=true`、`streams=true`、`fec=true`、`obfs=true`、`multi=true`），完成完整闭环验收：
+
+### 发现并当场修复的 2 个实机问题
+1. **Windows 嵌入式 SPA 静态资源路径分隔符 Bug（`internal/api/server.go`）**：原代码使用 `filepath.Clean(req.URL.Path)` 检查 `embed.FS` 文件存在性，在 Windows 下会将 `/` 转为反斜杠 `\`，导致 `/assets/*.js` 与 `/assets/*.css` 全部匹配失败并误回退返回 `index.html`（触发浏览器严格 MIME 校验白屏）。改为跨平台的 `path.Clean("/" + req.URL.Path)` 后彻底修复。
+2. **订阅分发页分段标签渲染 Bug（`web/src/views/DistributionView.vue`）**：在 `naive-ui@2.45.3` 下，自闭合无子节点的 `<n-tab-pane name="..." tab="..." />` 会因上游 `normalizeSlots(undefined)` 生成空默认插槽覆盖 `tab` 属性，导致客户端切换栏文字空白。改为标准无面板的 `<n-tab name="...">Label</n-tab>` 后全部 5 个客户端标签正常渲染。
+
+### 实机功能与跨境链路测试结果
+- **桌面浏览器全页面验收（Chrome）**：完成首次初始化 `/setup`、登录态 SQLite 持久化、「引擎管理」一键 SHA-256 校验下载并激活 `yamabiko 310.29`（`windows/amd64`, `fec gfni`）、「节点管理」导入与启停、「网络监控」实时遥测曲线、「订阅分发」5 客户端导出与预览，全部页面零 Console / Network 报错。
+- **真实 Clash Verge Rev 端到端链路验证**（Windows 物理网卡直连新加坡 VPS，对照组直连 SSH TCP 22 因跨境链路劣化超时失败）：
+  - **Clash Verge Rev 接入**：导入 Manager 导出的订阅后，节点以 `Socks5 / UDP` 形式正常显示，URLTest 实测延迟 `321 ms`（与同机 `VLESS + Reality` 的 `328 ms` 处于同一物理 RTT 水平）。
+  - **经 Clash 代理端口（`127.0.0.1:7897`）实测**：
+    - 出口 IP 与 Cloudflare Trace：确认落地新加坡 VPS（`loc=SG`、`colo=SIN`、`tls=TLSv1.3`）。
+    - HTTP 204 连续 3 次探测：全部返回 `204`（`648 ms` / `653 ms` / `651 ms`，稳定约 2 个 RTT）。
+    - **10 MB 下载实测**（`speed.cloudflare.com/__down?bytes=10000000`）：`10,000,000 B` 耗时 `4.19 s`，平均 **`2.39 MB/s`（约 `19.08 Mbps`）**。
+    - **流量闭环核对**：测速前后本机 `yamabiko` 控制口 `/status` 的 `bytes_down` 精准增长 `+10.37 MB`，确认 Clash 流量 100% 经由本地 SOCKS5 桥接端口与 Tsubasa 隧道转发。
 
 ---
 
@@ -64,5 +74,3 @@
 | `dist/tsubasa-manager-linux-amd64` | ELF 64-bit x86-64, statically linked | 16 MB | 见 `dist/SHA256SUMS.txt` |
 | `dist/tsubasa-manager-linux-arm64` | ELF 64-bit ARM aarch64, statically linked | 15 MB | 见 `dist/SHA256SUMS.txt` |
 | `dist/tsubasa-manager-windows-amd64.exe` | PE32+ executable (console) x86-64 | 16 MB | 见 `dist/SHA256SUMS.txt` |
-
-> **平台验证边界说明**：`tsubasa-manager-windows-amd64.exe` 已在 Linux 环境下成功交叉编译并通过 `file` 格式校验（`PE32+ x86-64`），其中包含 `CREATE_NO_WINDOW`、Job Object 防孤儿进程与启动自动打开浏览器逻辑，但本机为 Linux VM，**尚未在原生 Windows 桌面主机上进行双击启动与托盘/杀软实机冒烟测试**，建议在 Windows 主机执行最终验证。
