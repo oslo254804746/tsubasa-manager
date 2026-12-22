@@ -1,0 +1,18 @@
+services:
+  tsubasa-manager:
+    build: .
+    container_name: tsubasa-manager
+    restart: unless-stopped
+    environment:
+      # 首次启动可自动初始化管理员密码（建议改为强密码）
+      # TSUBASA_MANAGER_PASSWORD: "change-me-strong-password"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:18080:18080"
+      - "127.0.0.1:18081:18081"
+      # 局域网共享时可改为按需映射并配置设备密钥：
+      # - "21000-21050:21000-21050"
+    volumes:
+      - ./data:/data
+    # 如需宿主网络实现局域网自动发现与端口直通，可取消注释以下行：
+    # network_mode: host

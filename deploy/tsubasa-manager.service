@@ -1,0 +1,17 @@
+[Unit]
+Description=Tsubasa Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tsubasa
+WorkingDirectory=/var/lib/tsubasa-manager
+ExecStart=/usr/local/bin/tsubasa-manager -data /var/lib/tsubasa-manager -no-browser
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
