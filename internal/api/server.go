@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -271,7 +272,7 @@ func (s *Server) buildAdminRouter() http.Handler {
 				writeError(w, http.StatusNotFound, "接口不存在")
 				return
 			}
-			clean := strings.TrimPrefix(filepath.Clean(req.URL.Path), "/")
+			clean := strings.TrimPrefix(path.Clean("/"+req.URL.Path), "/")
 			if clean == "" || clean == "." {
 				clean = "index.html"
 			}

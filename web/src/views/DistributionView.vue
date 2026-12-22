@@ -26,11 +26,11 @@
     <!-- Client Selector -->
     <div class="tm-card mb-4">
       <n-tabs v-model:value="client" type="segment" @update:value="onClientChange">
-        <n-tab-pane name="verge-client" tab="Clash Verge Rev" />
-        <n-tab-pane name="mihomo-client" tab="Mihomo" />
-        <n-tab-pane name="openclash-client" tab="OpenClash" />
-        <n-tab-pane name="v2ray" tab="v2rayNG" />
-        <n-tab-pane name="singbox" tab="sing-box" />
+        <n-tab name="verge-client">Clash Verge Rev</n-tab>
+        <n-tab name="mihomo-client">Mihomo</n-tab>
+        <n-tab name="openclash-client">OpenClash</n-tab>
+        <n-tab name="v2ray">v2rayNG</n-tab>
+        <n-tab name="singbox">sing-box</n-tab>
       </n-tabs>
 
       <!-- Clash sub-mode tabs -->
