@@ -87,4 +87,86 @@ func TestRenderYamabikoTOMLOrderingAndNoPassword(t *testing.T) {
 	if _, err := RenderYamabikoTOML(nVia, RenderOptions{SocksListen: "127.0.0.1:21000"}); err == nil {
 		t.Fatal("expected error for via node in exits mode")
 	}
+
+	// Non-yb_ key must be rejected in [socks-keys]
+	if _, err := RenderYamabikoTOML(n, RenderOptions{
+		SocksListen: "0.0.0.0:21000",
+		IncludeLAN:  true,
+		Access: AccessConfig{
+			Keys: map[string]string{"phone": "plain-password"},
+		},
+	}); err == nil {
+		t.Fatal("expected error for non-yb_ key in [socks-keys]")
+	}
+}
+
+func TestAccessConfigHelpers(t *testing.T) {
+	ybKey, err := GenerateSocksKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name       string
+		acc        AccessConfig
+		wantAuth   bool
+		wantCustom bool
+	}{
+		{
+			name:       "empty",
+			acc:        AccessConfig{},
+			wantAuth:   false,
+			wantCustom: false,
+		},
+		{
+			name:       "blank user fields",
+			acc:        AccessConfig{Users: []ProxyUser{{Username: " ", Password: ""}, {Username: "alice", Password: ""}}},
+			wantAuth:   false,
+			wantCustom: false,
+		},
+		{
+			name:       "legacy yb_ key",
+			acc:        AccessConfig{Keys: map[string]string{"dev": ybKey}},
+			wantAuth:   true,
+			wantCustom: false,
+		},
+		{
+			name:       "user with yb_ key",
+			acc:        AccessConfig{Users: []ProxyUser{{Username: "alice", Password: ybKey}}},
+			wantAuth:   true,
+			wantCustom: false,
+		},
+		{
+			name:       "user with formatted yb_ key",
+			acc:        AccessConfig{Users: []ProxyUser{{Username: "alice", Password: strings.ToUpper(ybKey[:8]) + "-" + ybKey[8:]}}},
+			wantAuth:   true,
+			wantCustom: false,
+		},
+		{
+			name:       "user with custom password",
+			acc:        AccessConfig{Users: []ProxyUser{{Username: "alice", Password: "my-secret-password"}}},
+			wantAuth:   true,
+			wantCustom: true,
+		},
+		{
+			name: "mixed yb_ and custom user",
+			acc: AccessConfig{
+				Users: []ProxyUser{
+					{Username: "dev", Password: ybKey},
+					{Username: "alice", Password: "custom-password"},
+				},
+			},
+			wantAuth:   true,
+			wantCustom: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.acc.HasAuthCredentials(); got != tc.wantAuth {
+				t.Errorf("HasAuthCredentials() = %v, want %v", got, tc.wantAuth)
+			}
+			if got := tc.acc.HasCustomPasswords(); got != tc.wantCustom {
+				t.Errorf("HasCustomPasswords() = %v, want %v", got, tc.wantCustom)
+			}
+		})
+	}
 }

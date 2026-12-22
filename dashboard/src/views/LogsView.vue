@@ -9,7 +9,7 @@
         <n-select v-model:value="selectedNodeId" :options="nodeOptions" size="small" style="width: 200px" @update:value="load" />
         <n-input v-model:value="keyword" placeholder="过滤关键字" clearable size="small" style="width: 180px" />
         <n-checkbox v-model:checked="autoScroll">自动滚动</n-checkbox>
-        <n-button size="small" @click="download">下载</n-button>
+        <n-button size="small" :loading="downloading" @click="download">下载</n-button>
         <n-button size="small" type="error" @click="clear">清空</n-button>
       </div>
     </div>
@@ -32,7 +32,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useMessage } from 'naive-ui'
-import { api, formatTime } from '@/api/client'
+import { api, apiFetchBlob, formatTime } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type { LogEntry } from '@/types'
 
@@ -41,6 +41,7 @@ const message = useMessage()
 const selectedNodeId = ref<number>(0)
 const keyword = ref('')
 const autoScroll = ref(true)
+const downloading = ref(false)
 const logs = ref<LogEntry[]>([])
 const logBox = ref<HTMLElement | null>(null)
 
@@ -76,8 +77,23 @@ async function clear() {
   message.success('日志已清空')
 }
 
-function download() {
-  window.open(`/api/v1/logs/download?node_id=${selectedNodeId.value}`, '_blank')
+async function download() {
+  downloading.value = true
+  try {
+    const blob = await apiFetchBlob(`/logs/download?node_id=${selectedNodeId.value}`)
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = selectedNodeId.value > 0 ? `node-${selectedNodeId.value}.log` : 'tsubasa-manager.log'
+    document.body.appendChild(a)
+    a.click()
+    document.body.removeChild(a)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (e: any) {
+    message.error(e?.message || '下载日志失败')
+  } finally {
+    downloading.value = false
+  }
 }
 
 watch(
@@ -94,7 +110,7 @@ watch(
 )
 
 onMounted(async () => {
-  await store.refreshNodes()
-  await load()
+  await store.refreshNodes().catch(() => {})
+  await load().catch(() => {})
 })
 </script>

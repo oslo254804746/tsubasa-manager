@@ -6,31 +6,21 @@ on:
   pull_request:
 
 jobs:
-  test-and-build:
+  go-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
 
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
 
-      - name: Build frontend
-        working-directory: web
-        run: |
-          npm ci || npm install
-          npm run build
-
       - name: Go vet & tests
         run: |
           go vet ./...
-          go test -race -v ./...
+          go test -race ./...
 
-      - name: Cross-compile release binaries
+      - name: Cross-compile pure-Go binaries
         run: |
           bash scripts/build-all.sh
           cat dist/SHA256SUMS.txt
@@ -39,3 +29,27 @@ jobs:
         with:
           name: tsubasa-manager-binaries
           path: dist/
+
+  dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Build & package dashboard
+        run: |
+          bash scripts/build-dashboard.sh
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tsubasa-dashboard
+          path: |
+            dist/tsubasa-dashboard.zip
+            dist/SHA256SUMS.txt
+            dashboard/dist/

@@ -234,6 +234,30 @@ func (d *DB) GetDevice(id int64) (Device, error) {
 	return dev, nil
 }
 
+func (d *DB) GetDeviceByName(name string) (Device, error) {
+	var dev Device
+	var keyEnc, tokEnc string
+	var en int
+	err := d.sql.QueryRow(`
+		SELECT id, name, socks_key_enc, sub_token_enc, note, enabled, last_seen_at, created_at, updated_at
+		FROM devices WHERE name = ?
+	`, name).Scan(&dev.ID, &dev.Name, &keyEnc, &tokEnc, &dev.Note, &en, &dev.LastSeenAt, &dev.CreatedAt, &dev.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return dev, ErrNotFound
+	}
+	if err != nil {
+		return dev, err
+	}
+	dev.Enabled = en != 0
+	if dev.SocksKey, err = d.cipher.Decrypt(keyEnc); err != nil {
+		return dev, err
+	}
+	if dev.SubToken, err = d.cipher.Decrypt(tokEnc); err != nil {
+		return dev, err
+	}
+	return dev, nil
+}
+
 func (d *DB) GetDeviceBySubToken(tok string) (Device, error) {
 	var dev Device
 	if tok == "" {

@@ -6,18 +6,22 @@
         <p class="tm-page-sub">一键导出 Clash Verge Rev、Mihomo、OpenClash、v2rayNG、sing-box 配置与扩展脚本（绝不泄露 Tsubasa 原始密码）</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <n-tag size="small" :type="tlsEnabled ? 'success' : 'default'" round>
+          {{ tlsEnabled ? 'TLS 已启用' : 'TLS 未启用' }}
+        </n-tag>
         <n-radio-group v-model:value="mode" size="small" @update:value="loadPreview">
-          <n-radio-button value="local">本机模式 (127.0.0.1)</n-radio-button>
-          <n-radio-button value="lan">局域网共享模式</n-radio-button>
+          <n-radio-button value="local">本机 (local)</n-radio-button>
+          <n-radio-button value="lan">局域网 (lan)</n-radio-button>
+          <n-radio-button value="public">公网 (public)</n-radio-button>
         </n-radio-group>
         <n-select
-          v-if="mode === 'lan'"
+          v-if="mode === 'lan' || mode === 'public'"
           v-model:value="selectedDeviceId"
           :options="deviceOptions"
           clearable
-          placeholder="选择授权设备"
+          placeholder="选择代理用户 / 设备"
           size="small"
-          style="width: 170px"
+          style="width: 190px"
           @update:value="loadPreview"
         />
       </div>
@@ -53,7 +57,12 @@
       <!-- URL + QR + Instructions -->
       <div class="tm-card flex flex-col gap-4">
         <div>
-          <div class="font-semibold text-sm mb-2">订阅地址</div>
+          <div class="flex items-center justify-between mb-2">
+            <div class="font-semibold text-sm">订阅地址</div>
+            <n-tag size="tiny" :type="tlsEnabled ? 'success' : 'warning'" :bordered="false">
+              {{ tlsEnabled ? 'TLS 加密传输' : '明文 SOCKS5' }}
+            </n-tag>
+          </div>
           <div class="flex gap-2">
             <n-input :value="subURL" readonly class="mono text-xs" />
             <n-button type="primary" @click="doCopy(subURL, '订阅地址')">复制</n-button>
@@ -61,15 +70,29 @@
           <div class="text-xs mt-1.5" style="color: var(--tm-text-secondary)">
             当前发布地址：<span class="mono">{{ serverHost }}</span> · 独立订阅 Token 认证
           </div>
+          <div v-if="tlsEnabled && tlsFingerprint" class="text-xs mt-1 break-all" style="color: var(--tm-text-secondary)">
+            TLS 指纹：<span class="mono">{{ tlsFingerprint }}</span>
+          </div>
         </div>
 
         <div class="flex flex-col items-center p-3 rounded-lg border" style="background: #ffffff; border-color: var(--tm-border)">
-          <canvas ref="qrCanvas"></canvas>
+          <img v-if="qrUrl" :src="qrUrl" alt="订阅二维码" class="w-[184px] h-[184px] object-contain" />
+          <div v-else class="w-[184px] h-[184px] flex items-center justify-center text-xs text-slate-500">
+            {{ qrLoading ? '二维码生成中...' : '暂无二维码' }}
+          </div>
           <span class="text-xs mt-2 text-slate-600">手机或扫码客户端扫描导入</span>
         </div>
 
-        <n-alert v-if="mode === 'lan'" type="warning" title="局域网安全提示" :show-icon="true">
-          局域网 SOCKS5 传输段本身未加密，仅限可信家庭/办公内网使用，切勿暴露至公网。建议在「设备管理」为每台设备创建独立密钥。
+        <n-alert v-if="mode === 'lan' && !tlsEnabled" type="warning" title="局域网安全提示" :show-icon="true">
+          当前未启用 TLS，局域网 SOCKS5 传输段未加密，仅限可信内网使用。建议在「代理用户 / 设备」为每台设备创建独立密钥。
+        </n-alert>
+        <n-alert v-if="mode === 'public'" :type="tlsEnabled ? 'info' : 'error'" title="公网桥接模式提示" :show-icon="true">
+          <template v-if="tlsEnabled">
+            已启用 TLS。公网导出必须绑定至少一个启用的代理用户，请选择上方用户以生成含认证凭据的订阅；使用全局 Token 不会泄露用户密码。
+          </template>
+          <template v-else>
+            公网模式强烈建议在「系统设置」中启用 TLS，并务必选择上方已启用的代理用户。
+          </template>
         </n-alert>
 
         <div class="text-xs leading-relaxed flex flex-col gap-1.5" style="color: var(--tm-text-secondary)">
@@ -85,7 +108,7 @@
           </template>
           <template v-else-if="client === 'v2ray'">
             <div>1. v2rayNG 可直接导入本订阅（Base64 编码的标准 <code>socks://</code> 链接，已与官方 SocksFmt 对齐）。</div>
-            <div>2. 手机上必须使用局域网模式（<code>127.0.0.1</code> 在手机端指向手机自身）。</div>
+            <div>2. 手机上必须使用局域网或公网模式（<code>127.0.0.1</code> 在手机端指向手机自身）。</div>
           </template>
           <template v-else>
             <div>1. 导出格式遵循 sing-box v1.14 现代语法（<code>socks</code> v5 出站与 <code>ip_is_private</code> 规则）。</div>
@@ -120,16 +143,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
-import QRCode from 'qrcode'
-import { api, copyText } from '@/api/client'
-import type { DeviceItem } from '@/types'
+import { api, apiFetchBlob, copyText } from '@/api/client'
+import { useAppStore } from '@/stores/app'
+import type { DeviceItem, ExportPreviewResponse } from '@/types'
 
+const store = useAppStore()
 const message = useMessage()
 const client = ref('verge-client')
 const clashSubMode = ref<'full' | 'provider' | 'verge'>('full')
-const mode = ref<'local' | 'lan'>('local')
+const mode = ref<'local' | 'lan' | 'public'>('local')
 const devices = ref<DeviceItem[]>([])
 const selectedDeviceId = ref<number | null>(null)
 const targetGroup = ref('')
@@ -137,9 +161,13 @@ const inlineMode = ref(false)
 
 const subURL = ref('')
 const serverHost = ref('127.0.0.1')
+const tlsEnabled = ref(false)
+const tlsFingerprint = ref('')
 const previewContent = ref('')
 const snippetContent = ref('')
-const qrCanvas = ref<HTMLCanvasElement | null>(null)
+const qrUrl = ref('')
+const qrLoading = ref(false)
+let qrSeq = 0
 
 const isClashFamily = computed(() => ['verge-client', 'mihomo-client', 'openclash-client'].includes(client.value))
 const deviceOptions = computed(() => devices.value.filter((d) => d.enabled).map((d) => ({ label: d.name, value: d.id })))
@@ -164,39 +192,60 @@ const previewTitle = computed(() => {
   return map[effectiveFormat.value] || '配置预览'
 })
 
+function revokeQr() {
+  if (qrUrl.value) {
+    URL.revokeObjectURL(qrUrl.value)
+    qrUrl.value = ''
+  }
+}
+
+async function fetchQr(url: string, seq: number) {
+  if (!url) {
+    revokeQr()
+    return
+  }
+  qrLoading.value = true
+  try {
+    const blob = await apiFetchBlob(`/export/qr?url=${encodeURIComponent(url)}`)
+    if (seq !== qrSeq) return
+    revokeQr()
+    qrUrl.value = URL.createObjectURL(blob)
+  } catch {
+    if (seq === qrSeq) revokeQr()
+  } finally {
+    if (seq === qrSeq) qrLoading.value = false
+  }
+}
+
 function onClientChange() {
-  if (client.value === 'v2ray') mode.value = 'lan'
+  if (client.value === 'v2ray' && mode.value === 'local') mode.value = 'lan'
   loadPreview()
 }
 
 async function loadPreview() {
+  const seq = ++qrSeq
   try {
     const params = new URLSearchParams({
       format: effectiveFormat.value,
       mode: mode.value,
     })
-    if (selectedDeviceId.value && mode.value === 'lan') {
+    if (selectedDeviceId.value && (mode.value === 'lan' || mode.value === 'public')) {
       params.set('device_id', String(selectedDeviceId.value))
     }
     if (targetGroup.value.trim()) params.set('group', targetGroup.value.trim())
     if (inlineMode.value) params.set('inline', '1')
 
-    const res = await api.get<{
-      sub_url: string
-      server_host: string
-      content: string
-      snippet: string
-    }>(`/export/preview?${params.toString()}`)
+    const res = await api.get<ExportPreviewResponse>(`/export/preview?${params.toString()}`)
+    if (seq !== qrSeq) return
     subURL.value = res.sub_url
     serverHost.value = res.server_host
+    tlsEnabled.value = Boolean(res.tls_enabled)
+    tlsFingerprint.value = res.tls_fingerprint || ''
     previewContent.value = res.content
     snippetContent.value = res.snippet
-    await nextTick()
-    if (qrCanvas.value && res.sub_url) {
-      await QRCode.toCanvas(qrCanvas.value, res.sub_url, { width: 184, margin: 1 })
-    }
+    await fetchQr(res.sub_url, seq)
   } catch (e: any) {
-    message.error(e.message || '加载订阅预览失败')
+    message.error(e?.message || '加载订阅预览失败')
   }
 }
 
@@ -206,11 +255,21 @@ async function doCopy(txt: string, label: string) {
 }
 
 onMounted(async () => {
+  if (store.meta?.exposure_mode) {
+    mode.value = store.meta.exposure_mode
+  }
+  tlsEnabled.value = Boolean(store.meta?.tls_enabled)
+  tlsFingerprint.value = store.meta?.tls_fingerprint || ''
   try {
     devices.value = await api.get<DeviceItem[]>('/devices')
   } catch {
     // ignore
   }
   await loadPreview()
+})
+
+onBeforeUnmount(() => {
+  qrSeq++
+  revokeQr()
 })
 </script>

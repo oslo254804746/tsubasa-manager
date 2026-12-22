@@ -64,16 +64,23 @@ func (d *DB) LoadSettings() (config.Settings, error) {
 		if err := json.Unmarshal([]byte(raw), &s); err != nil {
 			return s, fmt.Errorf("parse manager_settings: %w", err)
 		}
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &rawMap); err == nil {
+			if _, hasMode := rawMap["exposure_mode"]; !hasMode {
+				s.ExposureMode = ""
+			}
+		}
 	}
-	if s.SocksAllowCIDRs == nil {
-		s.SocksAllowCIDRs = []string{}
-	}
-	if s.SocksNoKeyIPs == nil {
-		s.SocksNoKeyIPs = []string{}
-	}
+	s.APISecret = ""
+	s.Normalize()
 	if hash, ok, err := d.GetSetting("admin_password_hash"); err == nil && ok {
 		s.AdminPasswordHash = hash
 	}
+	secret, err := d.LoadAPISecret()
+	if err != nil {
+		return s, err
+	}
+	s.APISecret = secret
 	if encTok, ok, err := d.GetSetting("global_sub_token_enc"); err == nil && ok && encTok != "" {
 		if dec, derr := d.cipher.Decrypt(encTok); derr == nil {
 			s.GlobalSubToken = dec
@@ -93,14 +100,49 @@ func (d *DB) LoadSettings() (config.Settings, error) {
 }
 
 func (d *DB) SaveSettings(s config.Settings) error {
+	s.Normalize()
+	apiSecret := s.APISecret
 	cp := s
 	cp.AdminPasswordHash = ""
 	cp.GlobalSubToken = ""
+	cp.APISecret = ""
 	b, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
-	return d.SetSetting("manager_settings", string(b))
+	if err := d.SetSetting("manager_settings", string(b)); err != nil {
+		return err
+	}
+	return d.SaveAPISecret(apiSecret)
+}
+
+func (d *DB) SaveAPISecret(secret string) error {
+	if secret == "" {
+		if err := d.SetSetting("api_secret_enc", ""); err != nil {
+			return err
+		}
+		return d.SetSetting("api_secret_hash", "")
+	}
+	enc, err := d.cipher.Encrypt(secret)
+	if err != nil {
+		return err
+	}
+	if err := d.SetSetting("api_secret_enc", enc); err != nil {
+		return err
+	}
+	return d.SetSetting("api_secret_hash", hashToken(secret))
+}
+
+func (d *DB) LoadAPISecret() (string, error) {
+	enc, ok, err := d.GetSetting("api_secret_enc")
+	if err != nil || !ok || enc == "" {
+		return "", err
+	}
+	dec, err := d.cipher.Decrypt(enc)
+	if err != nil {
+		return "", fmt.Errorf("decrypt api_secret: %w", err)
+	}
+	return dec, nil
 }
 
 func (d *DB) SaveAdminPasswordHash(hash string) error {
@@ -262,6 +304,24 @@ func (d *DB) scanNode(s rowScanner) (node.Node, error) {
 
 func (d *DB) ListNodes() ([]node.Node, error) {
 	rows, err := d.sql.Query("SELECT " + nodeSelectCols + " FROM nodes ORDER BY sort_order ASC, id ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]node.Node, 0)
+	for rows.Next() {
+		n, err := d.scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// ListStaticNodes returns nodes not managed by an upstream subscription (subscription_id IS NULL).
+func (d *DB) ListStaticNodes() ([]node.Node, error) {
+	rows, err := d.sql.Query("SELECT " + nodeSelectCols + " FROM nodes WHERE subscription_id IS NULL ORDER BY sort_order ASC, id ASC")
 	if err != nil {
 		return nil, err
 	}
@@ -475,8 +535,15 @@ func (d *DB) TodayTrafficTotal() (up, down uint64, err error) {
 
 func (d *DB) ListAllSecrets() ([]string, error) {
 	secrets := make([]string, 0)
-	if s, err := d.LoadSettings(); err == nil && s.GlobalSubToken != "" {
-		secrets = append(secrets, s.GlobalSubToken)
+	if s, err := d.LoadSettings(); err == nil {
+		if s.GlobalSubToken != "" {
+			secrets = append(secrets, s.GlobalSubToken)
+		}
+		if s.APISecret != "" {
+			secrets = append(secrets, s.APISecret)
+		}
+	} else if sec, serr := d.LoadAPISecret(); serr == nil && sec != "" {
+		secrets = append(secrets, sec)
 	}
 	nodes, err := d.ListNodes()
 	if err == nil {

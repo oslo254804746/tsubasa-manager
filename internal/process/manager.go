@@ -3,6 +3,7 @@ package process
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +78,8 @@ type Manager struct {
 	mu         sync.RWMutex
 	instances  map[int64]*managedInstance
 	frontends  map[int64]*OnDemandProxy
+	tlsCfg     *tls.Config
+	tlsFP      string
 	enginePath string
 	engineVer  string
 	shutting   bool
@@ -137,8 +140,54 @@ func (m *Manager) Version() string {
 	return v
 }
 
-// BuildAccessConfig loads LAN access CIDRs and active device keys from SQLite.
+// SyncTLSConfig loads or generates the gateway TLS certificate and applies it to all active frontends.
+func (m *Manager) SyncTLSConfig(s config.Settings) (string, error) {
+	s.Normalize()
+	cfg, fp, err := LoadOrGenerateTLSConfig(TLSOptions{
+		Enabled:     s.TLSEnabled,
+		SelfSigned:  s.TLSSelfSigned,
+		CertFile:    s.TLSCertFile,
+		KeyFile:     s.TLSKeyFile,
+		SNI:         s.TLSSNI,
+		PublishHost: s.EffectivePublishHost(s.ExposureMode),
+		CertDir:     m.paths.Certs,
+	})
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	m.tlsCfg = cfg
+	m.tlsFP = fp
+	frontends := make([]*OnDemandProxy, 0, len(m.frontends))
+	for _, fe := range m.frontends {
+		frontends = append(frontends, fe)
+	}
+	m.mu.Unlock()
+	for _, fe := range frontends {
+		fe.SetTLSConfig(cfg)
+	}
+	return fp, nil
+}
+
+// TLSFingerprint returns the active gateway certificate's lowercase SHA-256 hex fingerprint.
+func (m *Manager) TLSFingerprint() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.tlsFP
+}
+
+// NeedsFrontendGateway reports whether nodes must be fronted by Manager's unified SOCKS5/HTTP gateway proxy.
+func NeedsFrontendGateway(s config.Settings, acc engine.AccessConfig) bool {
+	s.Normalize()
+	return s.StartupMode == config.StartupOnDemand ||
+		s.ExposureMode == config.ExposurePublic ||
+		s.TLSEnabled ||
+		acc.HasCustomPasswords()
+}
+
+// BuildAccessConfig loads exposure mode, access CIDRs, user credentials, and legacy yb_ device keys from SQLite.
 func (m *Manager) BuildAccessConfig(s config.Settings) (engine.AccessConfig, error) {
+	s.Normalize()
 	allow, err := engine.ParsePrefixList(s.SocksAllowCIDRs)
 	if err != nil {
 		return engine.AccessConfig{}, err
@@ -147,28 +196,51 @@ func (m *Manager) BuildAccessConfig(s config.Settings) (engine.AccessConfig, err
 	if err != nil {
 		return engine.AccessConfig{}, err
 	}
+	users := make([]engine.ProxyUser, 0)
 	keys := make(map[string]string)
 	devs, err := m.db.ListDevices()
 	if err != nil {
 		return engine.AccessConfig{}, err
 	}
 	for _, dev := range devs {
-		if dev.Enabled && dev.SocksKey != "" && engine.ValidDeviceName(dev.Name) {
+		if !dev.Enabled || dev.SocksKey == "" {
+			continue
+		}
+		users = append(users, engine.ProxyUser{
+			Username: dev.Name,
+			Password: dev.SocksKey,
+		})
+		if engine.ValidDeviceName(dev.Name) && engine.ValidateSocksKey(dev.SocksKey) == nil {
 			keys[dev.Name] = dev.SocksKey
 		}
 	}
-	return engine.AccessConfig{Keys: keys, Allow: allow, NoKey: noKey}, nil
+	return engine.AccessConfig{
+		Mode:  s.ExposureMode,
+		Users: users,
+		Keys:  keys,
+		Allow: allow,
+		NoKey: noKey,
+	}, nil
 }
 
 // ApplyStartupMode reconciles running processes/frontends when Manager boots or settings change.
 func (m *Manager) ApplyStartupMode(s config.Settings) error {
+	s.Normalize()
 	nodes, err := m.db.ListNodes()
 	if err != nil {
 		return err
 	}
+	acc, err := m.BuildAccessConfig(s)
+	if err != nil {
+		return err
+	}
+	useGateway := NeedsFrontendGateway(s, acc)
+
 	switch s.StartupMode {
 	case config.StartupAll:
-		m.closeAllFrontends()
+		if !useGateway {
+			m.closeAllFrontends()
+		}
 		for _, n := range nodes {
 			if n.Enabled && n.Via == "" {
 				if err := m.StartNode(n.ID); err != nil {
@@ -185,34 +257,76 @@ func (m *Manager) ApplyStartupMode(s config.Settings) error {
 			}
 		}
 	default: // manual
-		m.closeAllFrontends()
+		if !useGateway {
+			m.closeAllFrontends()
+		} else {
+			m.mu.RLock()
+			var idleFE []int64
+			for id := range m.frontends {
+				inst := m.instances[id]
+				if inst == nil || (inst.state != StateRunning && inst.state != StateStarting) {
+					idleFE = append(idleFE, id)
+				}
+			}
+			m.mu.RUnlock()
+			for _, id := range idleFE {
+				m.closeFrontend(id)
+			}
+		}
 	}
 	return nil
 }
 
 func (m *Manager) ensureFrontend(n node.Node, s config.Settings) error {
-	// If resident instance is occupying the public port, stop it first.
-	m.mu.RLock()
-	inst := m.instances[n.ID]
-	existing := m.frontends[n.ID]
-	m.mu.RUnlock()
-	if inst != nil && !inst.onDemand && inst.state == StateRunning {
-		_ = m.StopNode(n.ID)
-	}
-	if existing != nil {
-		return nil
-	}
+	s.Normalize()
 	acc, err := m.BuildAccessConfig(s)
 	if err != nil {
 		return err
 	}
 	listenAddr := fmt.Sprintf("%s:%d", s.EffectiveSocksBindHost(), n.SocksPort)
+
+	m.mu.RLock()
+	inst := m.instances[n.ID]
+	existing := m.frontends[n.ID]
+	tlsCfg := m.tlsCfg
+	m.mu.RUnlock()
+
+	if s.TLSEnabled && tlsCfg == nil {
+		if _, err := m.SyncTLSConfig(s); err != nil {
+			return err
+		}
+		m.mu.RLock()
+		tlsCfg = m.tlsCfg
+		m.mu.RUnlock()
+	}
+
+	// If a direct instance is occupying the public port, stop it first.
+	if inst != nil && !inst.onDemand && inst.state == StateRunning && inst.socksListen == listenAddr {
+		_ = m.stopInstance(n.ID)
+	}
+	if existing != nil {
+		if existing.listenAddr == listenAddr {
+			existing.SetAccess(acc)
+			existing.SetTLSConfig(tlsCfg)
+			if s.StartupMode == config.StartupOnDemand {
+				m.mu.Lock()
+				if cur := m.instances[n.ID]; cur != nil && cur.socksListen != listenAddr {
+					cur.onDemand = true
+				}
+				m.mu.Unlock()
+			}
+			return nil
+		}
+		m.closeFrontend(n.ID)
+	}
+
 	nodeID := n.ID
 	proxy := NewOnDemandProxy(nodeID, listenAddr, acc, func(ctx context.Context) (string, error) {
 		return m.startOnDemandBackend(ctx, nodeID)
 	}, func(level, msg string) {
 		m.logNode(nodeID, level, msg)
 	})
+	proxy.SetTLSConfig(tlsCfg)
 	if err := proxy.Start(m.ctx); err != nil {
 		return err
 	}
@@ -220,7 +334,11 @@ func (m *Manager) ensureFrontend(n node.Node, s config.Settings) error {
 	m.frontends[nodeID] = proxy
 	m.mu.Unlock()
 	m.emitChange(nodeID)
-	m.logNode(nodeID, "info", fmt.Sprintf("按需代理入口已就绪: %s（空闲 %ds 自动回收）", listenAddr, s.IdleTimeoutSec))
+	if s.StartupMode == config.StartupOnDemand {
+		m.logNode(nodeID, "info", fmt.Sprintf("按需代理入口已就绪: %s（空闲 %ds 自动回收，TLS=%v）", listenAddr, s.IdleTimeoutSec, tlsCfg != nil))
+	} else {
+		m.logNode(nodeID, "info", fmt.Sprintf("网关代理入口已就绪: %s（模式=%s，TLS=%v）", listenAddr, s.ExposureMode, tlsCfg != nil))
+	}
 	return nil
 }
 
@@ -229,7 +347,7 @@ func (m *Manager) startOnDemandBackend(ctx context.Context, nodeID int64) (strin
 	inst := m.instances[nodeID]
 	m.mu.RUnlock()
 	if inst != nil && inst.state == StateRunning && inst.backendSocks != "" {
-		return inst.backendSocks, nil
+		return socksDialAddr(inst.backendSocks), nil
 	}
 	n, err := m.db.GetNode(nodeID)
 	if err != nil {
@@ -242,15 +360,28 @@ func (m *Manager) startOnDemandBackend(ctx context.Context, nodeID int64) (strin
 	if err != nil {
 		return "", err
 	}
+	s.Normalize()
 	ephemeralPort, err := port.AllocateEphemeralLoopback()
 	if err != nil {
 		return "", err
 	}
 	backendAddr := fmt.Sprintf("127.0.0.1:%d", ephemeralPort)
-	if err := m.launchInstance(ctx, n, s, backendAddr, true, false); err != nil {
+	onDemand := s.StartupMode == config.StartupOnDemand
+	if err := m.launchInstance(ctx, n, s, backendAddr, onDemand, false); err != nil {
 		return "", err
 	}
 	return backendAddr, nil
+}
+
+func (m *Manager) closeFrontend(nodeID int64) {
+	m.mu.Lock()
+	p := m.frontends[nodeID]
+	delete(m.frontends, nodeID)
+	m.mu.Unlock()
+	if p != nil {
+		p.Close()
+		m.emitChange(nodeID)
+	}
 }
 
 func (m *Manager) closeAllFrontends() {
@@ -267,7 +398,7 @@ func (m *Manager) closeAllFrontends() {
 	}
 }
 
-// StartNode launches a node instance explicitly (resident mode).
+// StartNode launches a node instance explicitly (fronted by gateway when required).
 func (m *Manager) StartNode(nodeID int64) error {
 	n, err := m.db.GetNode(nodeID)
 	if err != nil {
@@ -277,11 +408,25 @@ func (m *Manager) StartNode(nodeID int64) error {
 	if err != nil {
 		return err
 	}
-	if s.StartupMode == config.StartupOnDemand {
+	s.Normalize()
+	acc, err := m.BuildAccessConfig(s)
+	if err != nil {
+		return err
+	}
+	if NeedsFrontendGateway(s, acc) {
 		if err := m.ensureFrontend(n, s); err != nil {
 			return err
 		}
 		_, err := m.startOnDemandBackend(m.ctx, nodeID)
+		if err != nil && s.StartupMode != config.StartupOnDemand {
+			m.mu.RLock()
+			inst := m.instances[nodeID]
+			running := inst != nil && (inst.state == StateRunning || inst.state == StateStarting)
+			m.mu.RUnlock()
+			if !running {
+				m.closeFrontend(nodeID)
+			}
+		}
 		return err
 	}
 	socksListen := fmt.Sprintf("%s:%d", s.EffectiveSocksBindHost(), n.SocksPort)
@@ -389,7 +534,7 @@ func (m *Manager) launchInstance(ctx context.Context, n node.Node, s config.Sett
 	defer cancelReady()
 	if err := m.waitReady(readyCtx, inst); err != nil {
 		m.logNode(n.ID, "error", fmt.Sprintf("节点就绪检查超时: %v", err))
-		_ = m.StopNode(n.ID)
+		_ = m.stopInstance(n.ID)
 		m.mu.Lock()
 		if cur := m.instances[n.ID]; cur != nil {
 			cur.state = StateError
@@ -540,6 +685,23 @@ func (m *Manager) waitLoop(waitCtx context.Context, inst *managedInstance) {
 	m.mu.Unlock()
 
 	if n, err := m.db.GetNode(inst.nodeID); err == nil && n.Enabled {
+		s.Normalize()
+		if acc, aerr := m.BuildAccessConfig(s); aerr == nil && NeedsFrontendGateway(s, acc) {
+			if err := m.ensureFrontend(n, s); err != nil {
+				m.logNode(inst.nodeID, "error", fmt.Sprintf("自动重启入口失败: %v", err))
+				return
+			}
+			ep, perr := port.AllocateEphemeralLoopback()
+			if perr != nil {
+				m.logNode(inst.nodeID, "error", fmt.Sprintf("自动重启分配回环端口失败: %v", perr))
+				return
+			}
+			backendAddr := fmt.Sprintf("127.0.0.1:%d", ep)
+			if err := m.launchInstance(m.ctx, n, s, backendAddr, false, false); err != nil {
+				m.logNode(inst.nodeID, "error", fmt.Sprintf("自动重启失败: %v", err))
+			}
+			return
+		}
 		socksListen := fmt.Sprintf("%s:%d", s.EffectiveSocksBindHost(), n.SocksPort)
 		if err := m.launchInstance(m.ctx, n, s, socksListen, false, s.LANEnabled); err != nil {
 			m.logNode(inst.nodeID, "error", fmt.Sprintf("自动重启失败: %v", err))
@@ -565,8 +727,17 @@ func (m *Manager) pipeLogs(nodeID int64, r io.Reader, defaultLevel string) {
 	}
 }
 
-// StopNode stops a running Yamabiko instance cleanly (leaves on-demand frontend bound if active).
+// StopNode stops a running Yamabiko instance cleanly.
+// In on_demand mode it leaves the frontend bound; otherwise it also closes the frontend to release the port.
 func (m *Manager) StopNode(nodeID int64) error {
+	err := m.stopInstance(nodeID)
+	if s, serr := m.db.LoadSettings(); serr == nil && s.StartupMode != config.StartupOnDemand {
+		m.closeFrontend(nodeID)
+	}
+	return err
+}
+
+func (m *Manager) stopInstance(nodeID int64) error {
 	m.mu.Lock()
 	inst := m.instances[nodeID]
 	if inst == nil {
@@ -624,7 +795,7 @@ func (m *Manager) RemoveNode(nodeID int64) {
 	if fe != nil {
 		fe.Close()
 	}
-	_ = m.StopNode(nodeID)
+	_ = m.stopInstance(nodeID)
 	m.mu.Lock()
 	delete(m.instances, nodeID)
 	m.mu.Unlock()
@@ -716,26 +887,38 @@ func (m *Manager) RunningCount() int {
 	return count
 }
 
-// SyncSocksAccessToRunning hot-updates [socks] / [socks-keys] on running resident instances
-// (picked up within 2s by Yamabiko watchSocksAccess) and updates on-demand frontends immediately.
+// SyncSocksAccessToRunning hot-updates [socks] / [socks-keys] on running direct instances
+// (picked up within 2s by Yamabiko watchSocksAccess) and updates gateway frontends immediately.
 func (m *Manager) SyncSocksAccessToRunning() error {
 	s, err := m.db.LoadSettings()
 	if err != nil {
 		return err
 	}
+	s.Normalize()
+
+	m.mu.RLock()
+	hasTLS := m.tlsCfg != nil
+	m.mu.RUnlock()
+	if s.TLSEnabled != hasTLS {
+		if _, err := m.SyncTLSConfig(s); err != nil {
+			return err
+		}
+	}
+
 	acc, err := m.BuildAccessConfig(s)
 	if err != nil {
 		return err
 	}
 
 	m.mu.RLock()
+	tlsCfg := m.tlsCfg
 	frontends := make([]*OnDemandProxy, 0, len(m.frontends))
 	for _, fe := range m.frontends {
 		frontends = append(frontends, fe)
 	}
 	running := make([]*managedInstance, 0, len(m.instances))
 	for _, inst := range m.instances {
-		if !inst.onDemand && inst.state == StateRunning {
+		if !inst.onDemand && inst.state == StateRunning && m.frontends[inst.nodeID] == nil {
 			running = append(running, inst)
 		}
 	}
@@ -743,6 +926,7 @@ func (m *Manager) SyncSocksAccessToRunning() error {
 
 	for _, fe := range frontends {
 		fe.SetAccess(acc)
+		fe.SetTLSConfig(tlsCfg)
 	}
 	for _, inst := range running {
 		n, err := m.db.GetNode(inst.nodeID)
@@ -764,6 +948,30 @@ func (m *Manager) SyncSocksAccessToRunning() error {
 		}
 	}
 	return nil
+}
+
+// ResolveLocalProbeAddr returns a loopback non-TLS SOCKS5 address for probing or speedtests.
+// If the node is sleeping behind an on-demand/gateway frontend, it wakes the backend first.
+func (m *Manager) ResolveLocalProbeAddr(ctx context.Context, nodeID int64) (string, error) {
+	m.mu.RLock()
+	inst := m.instances[nodeID]
+	fe := m.frontends[nodeID]
+	m.mu.RUnlock()
+
+	if inst != nil && inst.state == StateRunning && inst.backendSocks != "" {
+		return socksDialAddr(inst.backendSocks), nil
+	}
+	if fe != nil {
+		return m.startOnDemandBackend(ctx, nodeID)
+	}
+	n, err := m.db.GetNode(nodeID)
+	if err != nil {
+		return "", err
+	}
+	if inst != nil && inst.state == StateRunning {
+		return fmt.Sprintf("127.0.0.1:%d", n.SocksPort), nil
+	}
+	return "", errors.New("节点未运行")
 }
 
 func (m *Manager) reaperLoop() {
@@ -793,7 +1001,7 @@ func (m *Manager) reaperLoop() {
 			m.mu.RUnlock()
 			for _, id := range toStop {
 				m.logNode(id, "info", fmt.Sprintf("节点空闲超过 %ds，按需自动回收", s.IdleTimeoutSec))
-				_ = m.StopNode(id)
+				_ = m.stopInstance(id)
 			}
 		}
 	}

@@ -35,10 +35,11 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => ({
 
 onMounted(() => {
   setUnauthorizedHandler(() => {
-    store.authenticated = false
+    store.connected = false
+    store.lastConnectError = 'API Secret 验证失败或已变更，请重新连接'
     store.disconnectSSE()
-    if (router.currentRoute.value.name !== 'login' && router.currentRoute.value.name !== 'setup') {
-      router.push({ name: store.initialized ? 'login' : 'setup' })
+    if (router.currentRoute.value.name !== 'connect') {
+      router.push({ name: 'connect' })
     }
   })
 })

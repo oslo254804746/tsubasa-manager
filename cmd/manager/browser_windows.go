@@ -13,4 +13,4 @@ func openBrowser(url string) {
 	_ = cmd.Start()
 }
 
-func defaultOpenBrowser() bool { return true }
+func defaultOpenBrowser() bool { return false }

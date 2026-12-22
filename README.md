@@ -1,38 +1,52 @@
 # Tsubasa Manager
 
-**Tsubasa 协议节点管理器与本地 / 局域网代理订阅桥接平台**  
-简体中文 | [English](README.en.md) | [Clash Verge Rev 接入教程](docs/clash-guide.md) | [服务端部署指南](docs/server-setup.md) | [安装与 Docker 教程](docs/install.md)
+**纯 Go Config-First 的 Tsubasa 节点编排核心、统一 SOCKS5/HTTP(+TLS) 代理网关与多客户端订阅桥接平台**  
+简体中文 | [English](README.en.md) | [Clash Verge Rev 接入教程](docs/clash-guide.md) | [服务端部署指南](docs/server-setup.md) | [安装与部署教程](docs/install.md)
 
-Tsubasa Manager 是一个单文件、内嵌 Web 管理面板的独立管理器（Go + Vue 3 + Naive UI + 纯 Go SQLite），通过编排官方 **Yamabiko** 外部子进程，让 **Clash Verge Rev、Mihomo、OpenClash、v2rayNG、sing-box** 等现有代理客户端**无需修改或替换内核**，即可直接使用 Tsubasa 协议节点。
+Tsubasa Manager (`v0.2.0`) 是一个采用类似 Clash/Mihomo **三层解耦架构**的独立管理器：核心为 **100% 纯 Go 二进制（零 Node.js 构建依赖）**，以 `config.yaml` 为单一事实源，提供统一的本机 / 局域网 / 公网 Bridge 网关（支持自定义用户名/密码、`yb_` 密钥与 TLS 1.2+ 加密包装），并通过标准 **External Controller API（[`docs/openapi.yaml`](docs/openapi.yaml)）** 对接独立可选的标准 Web 面板（`dashboard/`）或任意第三方工具。通过编排官方 **Yamabiko** 外部子进程，让 **Clash Verge Rev、Mihomo、OpenClash、v2rayNG、sing-box** 等现有代理客户端**无需修改或替换内核**，即可直接使用 Tsubasa 协议节点。
 
-> **许可证边界**：本项目采用 **MIT License**；上游 **Tsubasa** 与 **Yamabiko** 采用 **PolyForm Noncommercial 1.0.0** 非商业许可证，本项目**不引入、不修改、不打包**上游源码或二进制文件，仅在运行时调用外部独立 `yamabiko` 子进程（支持在界面内一键校验官方 Release SHA-256 下载或本地导入）。详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+> **许可证边界**：本项目采用 **MIT License**；上游 **Tsubasa** 与 **Yamabiko** 采用 **PolyForm Noncommercial 1.0.0** 非商业许可证，本项目**不引入、不修改、不打包**上游源码或二进制文件，仅在运行时调用外部独立 `yamabiko` 子进程（支持 `engine.auto_download: true` 自动校验官方 Release SHA-256 下载或本地导入）。详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-## 工作原理：为什么需要它？
+## 三层解耦架构与工作原理
 
-由于 Mihomo / Clash / sing-box / v2rayNG 内核原生不支持 `type: tsubasa`，Tsubasa Manager 为每个 Tsubasa 出口节点分配持久化本地（或局域网）标准 **SOCKS5** 桥接端口（`21000–21999`），再通过独立订阅服务自动生成各客户端可直接导入的配置与防 TUN 回环规则：
+由于 Mihomo / Clash / sing-box / v2rayNG 内核原生不支持 `type: tsubasa`，Tsubasa Manager 为每个 Tsubasa 出口节点分配持久化的标准 **SOCKS5 / HTTP CONNECT（可选 TLS）** 桥接端口（`21000–21999`），再通过独立订阅服务或声明式静态 `exports:` 自动生成各客户端配置与防 TUN 回环规则：
 
 ```text
-浏览器 / 应用程序
-       │
-       ▼
-Clash Verge Rev / Mihomo / sing-box / v2rayNG  ◄── 自动同步订阅 (:18081, 独立 Token 鉴权)
-       │  标准 SOCKS5 (TCP + UDP)                  (自动注入服务器 IP 直连 / TUN 防回环排除)
-       ▼
-127.0.0.1:2100x  ──►  yamabiko 外部子进程       ◄── Tsubasa Manager 编排监管 (:18080, 会话认证)
-       │  Tsubasa UDP + FEC/HARQ + 混淆            (节点密码仅通过 TSUBASA_PASSWORD 环境变量注入)
-       ▼
-远端 tsubasa-tun 出口服务器 (:15300)
+  可选标准 Dashboard (dashboard/ | GitHub Pages | /ui/) / 第三方 TUI & 脚本
+                   │  Authorization: Bearer <api.secret>  (CORS + PNA)
+                   ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 1. 纯 Go 核心层: tsubasa-manager (零 Node.js 依赖)                   │
+  │    - config.yaml 单一事实源 (${ENV} 展开 + AST 保留注释原子 0600 写回) │
+  │    - Controller API (:18080) / 独立订阅服务 (:18081, Token 严格隔离)   │
+  │    - CLI: init / export / config export / status / probe / version  │
+  └────────────────────────────┬────────────────────────────────────────┘
+                               │ 环境变量注入 TSUBASA_PASSWORD + 回环 IPC
+  ┌────────────────────────────▼────────────────────────────────────────┐
+  │ 2. 统一前端网关层: local | lan | public Bridge                       │
+  │    - RFC 1929 自定义用户名/密码 + yb_ 密钥 + HTTP Basic 鉴权           │
+  │    - 可选 TLS 1.2+ 包装 (自定义证书或 ECDSA P-256 自签名 + 指纹导出)    │
+  │    - on_demand 按需懒启动与空闲回收 / 直连零额外跳数模式自动分流         │
+  └────────────────────────────┬────────────────────────────────────────┘
+                               │ 标准 SOCKS5 (TCP + UDP)
+                               ▼
+                     yamabiko 外部子进程 (exits 单节点)
+                               │ Tsubasa UDP + FEC/HARQ + 混淆
+                               ▼
+                     远端 tsubasa-tun 出口服务器 (:15300)
 ```
 
-- **常驻模式（`manual` / `all`）**：Clash 直接连接 `yamabiko` 子进程监听的 SOCKS5 端口，数据面**不经过 Manager 二次转发**，无多余跳数。
-- **按需启动模式（`on_demand`）**：平时不常驻 `yamabiko` 以节省内存；Manager 先持有 `21000–21999` 稳定入口，首连触发 `singleflight` 懒启动（支持 TCP/HTTP/UDP ASSOCIATE），空闲超时自动回收。
-- **Tsubasa 协议适用场景**：任何协议都无法突破物理光缆 RTT 下限，在低丢包顺畅链路上空载延迟与 VLESS+Reality 基本一致；但在**高延迟 + 丢包、晚高峰拥塞、特定包长丢弃（drop window）或直连 TCP 易卡死/超时**的劣化线路上，Tsubasa 的 UDP + 自适应 FEC/HARQ + `streams` + 多路径源端口优选（`paths`）能显著提升持续吞吐与连接稳定性。
+- **直连零跳模式**（`manual` / `all`，且非 `public`、无 TLS、无自定义非 `yb_` 密码）：Clash 直接连接 `yamabiko` 子进程 SOCKS5 端口，无二次转发开销。
+- **统一网关模式**（启用 `on_demand`、`public` Bridge、TLS 或自定义密码时自动切换）：由 Manager 持有 `21000–21999` 稳定入口执行鉴权、TLS 终止与懒启动（`singleflight` 合并 + 空闲自动回收），后端 `yamabiko` 仅监听随机回环端口。
+- **Tsubasa 协议适用场景**：在低丢包顺畅链路上空载延迟与 VLESS+Reality 基本一致；但在**高延迟 + 丢包、晚高峰拥塞、特定包长丢弃（drop window）或直连 TCP 易超时**的劣化线路上，Tsubasa 的 UDP + 自适应 FEC/HARQ + `streams` + 多路径优选（`paths`）能显著提升吞吐与稳定性。
 
 ---
 
 ## 界面与使用效果预览
+
+以下截图展示独立可选的 **Standard Dashboard**（`dashboard/`）与 Clash Verge Rev 实机接入效果：
 
 ### 1. 控制台概览
 实时展示在线节点数、应用层上下行速率曲线、Yamabiko `/status` 实测 RTT / 丢包 / FEC 恢复统计与最近运行事件：
@@ -47,11 +61,11 @@ Clash Verge Rev / Mihomo / sing-box / v2rayNG  ◄── 自动同步订阅 (:18
 ![引擎管理](docs/images/ui-engine.png)
 
 ### 3. 多客户端订阅分发
-一键切换 **Clash Verge Rev / Mihomo / OpenClash / v2rayNG / sing-box**，支持「本机模式（`127.0.0.1`）」与「局域网共享模式」，绝不在导出配置中泄露 Tsubasa 原始密码：
+一键切换 **Clash Verge Rev / Mihomo / OpenClash / v2rayNG / sing-box**，支持「本机（`local`）」「局域网（`lan`）」「公网 Bridge（`public`）」三种模式与 TLS 状态展示，绝不在导出配置中泄露 Tsubasa 原始密码：
 
 ![订阅分发 - 完整订阅 YAML](docs/images/ui-distribution.png)
 
-如果 Clash Verge Rev 中**已有其他机场订阅**，可切换到 **「Clash Verge 扩展脚本 (JS)」**，一键复制幂等扩展脚本，无侵入注入 Tsubasa 节点并自动写入 `tun.route-exclude-address` 与服务器直连防回环规则：
+如果 Clash Verge Rev 中**已有其他机场订阅**，可切换到 **「Clash Verge 扩展脚本 (JS)」**，一键复制幂等扩展脚本，无侵入注入 Tsubasa 节点并自动写入 `tun.route-exclude-address` 与防回环直连规则：
 
 ![订阅分发 - Clash Verge Rev 幂等扩展脚本](docs/images/ui-distribution-verge.png)
 
@@ -69,69 +83,77 @@ Clash Verge Rev / Mihomo / sing-box / v2rayNG  ◄── 自动同步订阅 (:18
 
 ## 核心特性
 
-- **零门槛单文件**：Go 后端 + 内嵌 Vue 3 + Naive UI 前端，内置纯 Go SQLite，无需安装 Node.js 或外部数据库。
-- **完整的节点生命周期**：支持 `tsubasa://` 分享链接、多行、Base64、Yamabiko TOML 及二维码图片导入；自动将 `nodes` 转换为单节点 `exits` 模式并对 `via` 等不兼容参数给出明确警告。
-- **自动端口与进程监管**：持久化分配 SOCKS5（`21000–21999`）与控制端口（`22000–22999`）；支持手动、全部启动、**按需启动**（含 `singleflight` 首连合并、TCP/UDP ASSOCIATE 代理与空闲回收）、异常指数退避重启及退出清理孤儿进程（Windows Job Object / Linux `Pdeathsig`）。
-- **多客户端订阅分发**：
-  - Clash 完整订阅 YAML
-  - Mihomo 完整订阅 YAML（含 `tun.route-exclude-address`）
-  - Clash Proxy Provider 片段
-  - 幂等 Clash Verge Rev 扩展脚本（重复执行不产生重复配置）
-  - v2rayNG Base64 `socks://` 订阅
-  - sing-box v1.14 JSON 配置
-- **局域网共享与设备授权**：复用 Yamabiko 官方 `[socks-keys]`（`yb_` 256-bit 密钥）2 秒热重载，支持独立设备订阅 Token 与一键吊销。
-- **安全性优先**：节点密码以 AES-256-GCM 密文存储，仅通过 `TSUBASA_PASSWORD` 环境变量传给子进程，绝不写入 TOML、命令行、日志或导出订阅；管理面板（`18080`）与订阅服务（`18081`）认证严格隔离。
+- **纯 Go 核心与 Config-First 单一事实源**：核心无 Node.js 构建依赖，以 `config.yaml` 为权威配置（支持 `${VAR}` / `${VAR:-default}` 展开），API 变更通过 YAML AST 保留注释与占位符原子写回（`0600`），SQLite 专注运行态与密文存储；支持 `api.enabled: false` 纯无头模式与声明式静态 `exports:`。
+- **完整的 CLI 工具链**：内置 `init`、`export`、`config export`、`status`、`probe`、`version` 子命令，支持从 `v0.1` SQLite 数据库一键迁移到 YAML。
+- **Clash/Mihomo 风格 External Controller API**：采用 `api.secret` 无状态 Bearer 鉴权（回环免密、非回环强制 Secret），内置 CORS 与 Private Network Access 支持，提供完整 **[OpenAPI 3.0.3 规范](docs/openapi.yaml)**；可选通过 `api.external_ui` / `api.external_ui_url` 将 `dashboard/` 挂载于 `/ui/`，或通过独立托管多后端切换管理。
+- **公网 Bridge 与可选 TLS 代理网关**：支持 `local` / `lan` / `public` 三种暴露模式、RFC 1929 自定义用户名/密码与 `yb_` 密钥、HTTP CONNECT Basic 认证以及 **TLS 1.2+ 包装**（自有证书或自动生成 10 年期 ECDSA P-256 自签名证书与 SHA-256 指纹）。`public` 模式下强制至少启用一个用户，防回环规则自动改为绕过远程 Bridge 地址；注：依 RFC 1928 规范，`UDP ASSOCIATE` 独立 UDP 转发包本身不经 TLS/DTLS 加密，详见 [`docs/architecture.md`](docs/architecture.md)。
+- **多客户端订阅分发**：支持 Clash YAML、Mihomo YAML（含 `tun.route-exclude-address` / TLS 指纹）、Proxy Provider、幂等 Clash Verge Rev 扩展脚本（`verge.js`）、v2rayNG Base64 `socks://` 与 sing-box v1.12+/v1.14 JSON（TLS 启用时自动输出 HTTP CONNECT over TLS）。
+- **引擎自动校验与严格安全隔离**：支持 `engine.auto_download: true` 启动自动拉取并校验官方 Yamabiko `SHA256SUMS`；节点密码与 `api.secret` 使用 AES-256-GCM 加密存储，节点密码仅经 `TSUBASA_PASSWORD` 环境变量传入子进程；Controller API 与订阅 Token 严格隔离。
 
 ---
 
 ## 快速上手
 
-### Windows 快速体验（推荐）
-
-```text
-1. 获取 tsubasa-manager-windows-amd64.exe，放入独立目录（如 D:\tsubasa-manager\）
-2. 双击运行（自动打开 http://127.0.0.1:18080 并在同目录初始化 data\）
-3. 首次打开设置管理员密码（至少 6 位）
-4. 进入「引擎管理」→ 点击「检查官方更新」一键校验下载 yamabiko.exe（或直接放到同目录）
-5. 进入「节点管理」→「批量/链接导入」粘贴 tsubasa:// 链接 → 点击「启动」
-6. 进入「订阅分发」→ 复制 Clash Verge Rev 完整订阅或扩展脚本导入即可使用
-```
-
-### 从源码构建
-
-需要 Go `1.26+` 与 Node.js `22+`（如通过 `mise` / `nvm` 管理）：
+### 1. Config-First 一键初始化（本机模式）
 
 ```bash
-# 1. 安装前端依赖并构建内嵌静态资源至 internal/webembed/dist
-cd web && npm ci && npm run build && cd ..
+# 生成带注释的 config.yaml（默认 engine.auto_download: true，权限 0600）
+./tsubasa-manager init -o config.yaml --uri "tsubasa://PASSWORD@203.0.113.1:15300?transport=udp&obfs=tls#Tokyo"
 
-# 2. 编译当前平台二进制（或执行 bash scripts/build-all.sh 交叉编译全平台）
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager ./cmd/manager
+# 启动核心服务（自动检测或 SHA-256 校验下载 yamabiko）
+./tsubasa-manager -config config.yaml -data ./data
 
-# 3. 运行 Go 单元测试（含竞态检测）
-go test -race ./...
-
-# 4. 启动服务
-./dist/tsubasa-manager -data ./data -no-browser
+# 通过 CLI 查看状态、执行探测或离线导出配置
+./tsubasa-manager status -config config.yaml
+./tsubasa-manager probe -config config.yaml all
+./tsubasa-manager export -config config.yaml --format mihomo -o ./mihomo.yaml
 ```
 
-### Docker 部署
+### 2. 一键开启公网 Bridge + TLS SOCKS5/HTTP
+
+```bash
+# 自动生成 api.secret、默认用户密码与 ECDSA P-256 自签名 TLS 配置
+./tsubasa-manager init -o config.yaml --public --tls --host edge.example.com --user alice
+./tsubasa-manager -config config.yaml -data ./data
+```
+
+### 3. 可选：启用标准 Dashboard（`dashboard/`）
+
+- **挂载到核心 `/ui/`**：在 `config.yaml` 中设置 `api.external_ui: ./ui`（可同时配置 `api.external_ui_url` 指向 `tsubasa-dashboard.zip` Release 资源），访问 `http://127.0.0.1:18080/ui/` 即可。
+- **独立运行 / 多后端管理**：在 `dashboard/` 目录执行 `npm ci && npm run build` 托管静态页面（或部署到 GitHub Pages），借助核心的 CORS + Private Network Access 直接连接并切换多个本地或远程后端。
+
+### 4. 从源码构建（核心零 Node.js 依赖）
+
+仅需 **Go 1.26+** 即可构建核心程序：
+
+```bash
+# 纯 Go 编译当前平台核心（或运行 bash scripts/build-all.sh 交叉编译全平台）
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager ./cmd/manager
+
+# 运行全量测试（含竞态检测）
+go test -race ./...
+```
+
+如需构建独立标准 Dashboard，需 **Node.js 22+**：`cd dashboard && npm ci && npm run build`。
+
+### 5. Docker 部署
 
 ```bash
 docker compose up -d --build
 ```
 
-默认仅映射 `127.0.0.1:18080` 与 `127.0.0.1:18081`，数据持久化在 `./data`。
+数据持久化在 `./data`（支持挂载 `./config.yaml:/data/config.yaml` 与通过 `TSUBASA_API_SECRET` 设置密钥），详见 [`docs/install.md`](docs/install.md)。
 
 ---
 
 ## 文档导航
 
+- [`docs/openapi.yaml`](docs/openapi.yaml) — Controller API v1 & 订阅服务完整 OpenAPI 3.0.3 规范
+- [`docs/api.md`](docs/api.md) — Controller API、Bearer 鉴权、CORS/PNA 与订阅分发文档
+- [`docs/install.md`](docs/install.md) — Config-First 快速开始、无头模式、CLI、Public Bridge + TLS 与 Docker 部署教程
+- [`docs/architecture.md`](docs/architecture.md) — 三层解耦架构、统一网关、YAML 单一事实源与安全边界设计
 - [`docs/clash-guide.md`](docs/clash-guide.md) — Clash Verge Rev / Mihomo / OpenClash 图文接入与防 TUN 回环指南
-- [`docs/install.md`](docs/install.md) — Windows / Linux / Docker 安装与局域网共享教程
 - [`docs/server-setup.md`](docs/server-setup.md) — 远端 `tsubasa-tun` 服务端配套部署指南（含官方 systemd 配置）
-- [`docs/api.md`](docs/api.md) — REST、SSE 与订阅分发 API 文档
-- [`docs/architecture.md`](docs/architecture.md) — 系统架构与安全隔离设计文档
 - [`docs/research.md`](docs/research.md) — 上游源码研究记录（基于 `v310.29`）
 - [`docs/test-report.md`](docs/test-report.md) — 单元测试、真实 E2E 与 Windows 实机验证报告
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — 第三方依赖与许可证声明

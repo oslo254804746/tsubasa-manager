@@ -4,15 +4,28 @@ services:
     container_name: tsubasa-manager
     restart: unless-stopped
     environment:
-      # 首次启动可自动初始化管理员密码（建议改为强密码）
-      # TSUBASA_MANAGER_PASSWORD: "change-me-strong-password"
       TZ: Asia/Shanghai
+      # Controller API 监听非回环地址（如 0.0.0.0:18080）时必须设置 Bearer Secret。
+      # 也可在 config.yaml 的 api.secret 中配置（推荐使用强随机字符串）。
+      # TSUBASA_API_SECRET: "change-me-strong-secret"
+    # Config-first 模式：在 ./data/config.yaml（或下方挂载的 ./config.yaml）中声明
+    # exposure.mode / api.listen / api.secret / tls / nodes / exports。
+    # 若使用默认桥接网络并从宿主机访问 18080/18081，请在 config.yaml 设置 api.listen: "0.0.0.0:18080"
+    # （同时设置 TSUBASA_API_SECRET 或 api.secret），或取消下方 command 注释：
+    # command: ["-api-listen", "0.0.0.0:18080", "-sub-listen", "0.0.0.0:18081"]
     ports:
       - "127.0.0.1:18080:18080"
       - "127.0.0.1:18081:18081"
-      # 局域网共享时可改为按需映射并配置设备密钥：
+      # 局域网共享或公网 Bridge 模式（支持 SOCKS5/HTTP over TLS）：
+      # 请在 config.yaml 设置 exposure.mode: "public"、配置至少一个 exposure.users 账号，
+      # 并启用 exposure.tls（self_signed: true 自动签发 ECDSA 证书至 /data/certs，
+      # 或挂载自定义 cert_file / key_file）：
       # - "21000-21050:21000-21050"
     volumes:
       - ./data:/data
-    # 如需宿主网络实现局域网自动发现与端口直通，可取消注释以下行：
+      # 可选：挂载独立 config.yaml（默认自动读取 /data/config.yaml；GitOps 只读场景可追加 :ro）
+      # - ./config.yaml:/data/config.yaml
+      # 可选：挂载自定义 TLS 证书（与 config.yaml 的 exposure.tls.cert_file / key_file 对应）
+      # - ./certs:/data/certs:ro
+    # 如需宿主网络实现局域网自动发现与端口直通（且允许 127.0.0.1 回环免密访问），可取消注释以下行：
     # network_mode: host

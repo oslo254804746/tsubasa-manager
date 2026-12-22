@@ -45,28 +45,50 @@
         class="h-14 px-4 flex items-center justify-between gap-3"
         style="background: var(--tm-surface)"
       >
-        <div class="flex items-center gap-3 min-w-0">
+        <div class="flex items-center gap-2.5 min-w-0">
           <n-button quaternary circle class="md:hidden" @click="mobileDrawer = true">
             <template #icon><n-icon :component="MenuOutline" /></template>
           </n-button>
           <div class="font-semibold text-sm truncate">{{ currentTitle }}</div>
-          <n-tag size="small" :type="store.engineReady ? 'success' : 'warning'" round>
+          <n-tag size="small" :type="store.engineReady ? 'success' : 'warning'" round class="hidden sm:inline-flex">
             {{ store.engineReady ? `Yamabiko ${store.engineVersion || '就绪'}` : '未配置引擎' }}
           </n-tag>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
+          <!-- Connected Backend Badge -->
+          <div
+            class="hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs"
+            style="background: var(--tm-surface-muted); border-color: var(--tm-border)"
+            :title="backendTooltip"
+          >
+            <span class="font-medium max-w-[140px] truncate">{{ backendName }}</span>
+            <n-tag size="tiny" :type="exposureTagType" round>
+              {{ exposureLabel }}
+            </n-tag>
+            <n-tag v-if="store.meta?.tls_enabled" size="tiny" type="success" round>
+              TLS
+            </n-tag>
+          </div>
+
           <n-tag size="small" :type="store.sseConnected ? 'info' : 'default'" round :bordered="false">
             {{ store.sseConnected ? '实时同步' : '连接中' }}
           </n-tag>
+
           <n-button quaternary circle title="切换明暗主题" @click="store.toggleTheme()">
             <template #icon>
               <n-icon :component="store.darkMode ? SunnyOutline : MoonOutline" />
             </template>
           </n-button>
-          <n-button quaternary size="small" @click="handleLogout">
+
+          <n-button quaternary size="small" @click="handleSwitchBackend">
+            <template #icon><n-icon :component="SwapHorizontalOutline" /></template>
+            <span class="hidden sm:inline">切换后端</span>
+          </n-button>
+
+          <n-button quaternary size="small" @click="handleDisconnect">
             <template #icon><n-icon :component="LogOutOutline" /></template>
-            <span class="hidden sm:inline">退出</span>
+            <span class="hidden sm:inline">断开连接</span>
           </n-button>
         </div>
       </n-layout-header>
@@ -100,6 +122,7 @@ import {
   MoonOutline,
   LogOutOutline,
   MenuOutline,
+  SwapHorizontalOutline,
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
 
@@ -117,7 +140,7 @@ const menuOptions: MenuOption[] = [
   { label: '订阅管理', key: 'subscriptions', icon: renderIcon(CloudDownloadOutline) },
   { label: '订阅分发', key: 'distribution', icon: renderIcon(ShareSocialOutline) },
   { label: '网络监控', key: 'monitor', icon: renderIcon(PulseOutline) },
-  { label: '设备管理', key: 'devices', icon: renderIcon(PhonePortraitOutline) },
+  { label: '代理用户 / 设备', key: 'devices', icon: renderIcon(PhonePortraitOutline) },
   { label: '引擎管理', key: 'engine', icon: renderIcon(CubeOutline) },
   { label: '运行日志', key: 'logs', icon: renderIcon(TerminalOutline) },
   { label: '系统设置', key: 'settings', icon: renderIcon(SettingsOutline) },
@@ -125,6 +148,20 @@ const menuOptions: MenuOption[] = [
 
 const activeKey = computed(() => String(route.name || 'overview'))
 const currentTitle = computed(() => String(route.meta.title || 'Tsubasa Manager'))
+
+const backendName = computed(() => store.activeBackend?.name || '当前主机 (同源)')
+const exposureMode = computed(() => store.meta?.exposure_mode || 'local')
+const exposureLabel = computed(() => exposureMode.value.toUpperCase())
+const exposureTagType = computed<'default' | 'warning' | 'error'>(() => {
+  if (exposureMode.value === 'public') return 'error'
+  if (exposureMode.value === 'lan') return 'warning'
+  return 'default'
+})
+const backendTooltip = computed(() => {
+  const url = store.activeBackend?.baseUrl || '同源 (/api/v1)'
+  const tls = store.meta?.tls_enabled ? ' · TLS 已启用' : ''
+  return `${backendName.value} (${url}) · ${exposureMode.value}${tls}`
+})
 
 function handleNav(key: string) {
   router.push({ name: key })
@@ -135,14 +172,18 @@ function handleMobileNav(key: string) {
   router.push({ name: key })
 }
 
-async function handleLogout() {
-  await store.logout()
-  router.push({ name: 'login' })
+function handleSwitchBackend() {
+  router.push({ name: 'connect' })
+}
+
+function handleDisconnect() {
+  store.disconnect()
+  router.push({ name: 'connect' })
 }
 
 onMounted(async () => {
   store.connectSSE()
-  await Promise.all([store.refreshOverview(), store.refreshNodes()]).catch(() => {})
+  await Promise.all([store.refreshOverview(), store.refreshNodes(), store.refreshMeta()]).catch(() => {})
 })
 
 onUnmounted(() => {

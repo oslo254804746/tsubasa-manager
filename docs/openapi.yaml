@@ -1,0 +1,2585 @@
+openapi: 3.0.3
+info:
+  title: Tsubasa Manager Controller API
+  version: 0.2.0
+  description: |
+    Clash/Mihomo-style External Controller API (v1) and independent Subscription HTTP Server
+    for **Tsubasa Manager** — a pure-Go Config-First manager, unified SOCKS5/HTTP(+TLS) frontend
+    gateway, and multi-client subscription bridge for Tsubasa / Yamabiko nodes.
+
+    ### Authentication Model (Strict Isolation)
+    - **Controller API (`/api/v1/*`, default `http://127.0.0.1:18080`)**:
+      - When `api.secret` is configured (`auth_mode: "secret"`), all protected endpoints require
+        `Authorization: Bearer <api.secret>`.
+      - On `/api/v1/events`, `/api/v1/logs/download`, and `/api/v1/export/qr` only,
+        `?token=<api.secret>` is accepted as a fallback when no `Authorization` header is present
+        (e.g., native download/SSE/image clients).
+      - When `api.secret` is empty (`auth_mode: "none"`), requests are accepted **only** from
+        loopback remote addresses (`127.0.0.1` / `::1` / `localhost`). Binding `api.listen` to a
+        non-loopback address without `api.secret` is refused at startup and rejected by validation.
+      - Subscription tokens (`global_sub_token` or `device.sub_token`) can **never** authorize
+        Controller API endpoints.
+    - **Subscription Server (`/sub/*`, default `http://127.0.0.1:18081`)**:
+      - Authenticated exclusively via `?token=<global_sub_token | device.sub_token>`.
+      - Controller `api.secret` can **never** authorize `/sub/*` endpoints.
+
+    ### CORS & Private Network Access (PNA)
+    - The Controller API applies CORS middleware configured by `api.cors_origins` (default `["*"]`).
+    - When `Origin` matches an allowed entry (or `"*"`), the server sets
+      `Access-Control-Allow-Origin` (echoing the request `Origin` when present),
+      `Vary: Origin`, `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`,
+      and `Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Cache-Control`.
+    - When the browser sends `Access-Control-Request-Private-Network: true`, the server responds
+      with `Access-Control-Allow-Private-Network: true` so hosted HTTPS dashboards (e.g., GitHub
+      Pages) can connect to a local `127.0.0.1` or LAN Controller API.
+    - `OPTIONS` preflight requests return `204 No Content` before authentication checks.
+
+    ### External UI Hosting
+    - When `api.external_ui` (optionally bootstrapped from `api.external_ui_url`) contains
+      `index.html`, the SPA is served under `/ui/` and `GET /` redirects (`302`) to `/ui/`.
+    - Otherwise `GET /` returns a discovery JSON object pointing integrators to `/api/v1`.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: http://127.0.0.1:18080
+    description: Controller API server (default loopback listener)
+  - url: http://127.0.0.1:18081
+    description: Independent Subscription server (default loopback listener)
+tags:
+  - name: Discovery
+    description: Root discovery and optional External UI routes
+  - name: Public
+    description: Unauthenticated health, metadata, and API secret verification endpoints
+  - name: Overview
+    description: Real-time snapshot, historical telemetry, and SSE stream
+  - name: Config
+    description: YAML single-source-of-truth inspection and declarative static exports
+  - name: Nodes
+    description: Managed Tsubasa node CRUD, batch ops, lifecycle, probes, TOML, share URIs, and logs
+  - name: Subscriptions
+    description: Upstream Tsubasa subscription feeds and refresh history
+  - name: Export
+    description: Client configuration preview and QR code generation
+  - name: Devices
+    description: Proxy users / devices (custom username/password or yb_ keys) and LAN interfaces
+  - name: Engine
+    description: External Yamabiko binary management (SHA-256 verified official releases & local import)
+  - name: Logs
+    description: Redacted manager and node logs query, clear, and download
+  - name: Settings
+    description: Manager settings (exposure, TLS, API, engine, exports) and global subscription token rotation
+  - name: SubscriptionServer
+    description: Independent Subscription HTTP server endpoints (:18081, isolated token auth)
+security:
+  - bearerAuth: []
+paths:
+  /:
+    get:
+      tags: [Discovery]
+      summary: Controller discovery JSON or redirect to /ui/
+      description: |
+        Redirects (`302 Found`) to `/ui/` when `api.external_ui` is configured and ready;
+        otherwise returns basic discovery JSON.
+      security: []
+      responses:
+        '200':
+          description: Discovery metadata when external_ui is not mounted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+                    example: tsubasa-manager
+                  version:
+                    type: string
+                    example: 0.2.0
+                  api:
+                    type: string
+                    example: /api/v1
+                  auth_mode:
+                    type: string
+                    enum: [none, secret]
+                  hint:
+                    type: string
+        '302':
+          description: Redirect to /ui/ when external_ui is ready
+
+  /ui:
+    get:
+      tags: [Discovery]
+      summary: Redirect to /ui/ when external_ui is ready
+      security: []
+      responses:
+        '302':
+          description: Redirect to /ui/
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /ui/{path}:
+    get:
+      tags: [Discovery]
+      summary: Serve static assets or SPA fallback from api.external_ui
+      security: []
+      parameters:
+        - name: path
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Requested static file or index.html SPA fallback
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/health:
+    get:
+      tags: [Public]
+      summary: Health check and runtime metadata
+      security: []
+      responses:
+        '200':
+          description: Service health and capability metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetaInfo'
+
+  /api/v1/meta:
+    get:
+      tags: [Public]
+      summary: Extended controller metadata and capabilities
+      description: Returns the same payload as `/api/v1/health` for Controller capability discovery.
+      security: []
+      responses:
+        '200':
+          description: Controller metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetaInfo'
+
+  /api/v1/auth/status:
+    get:
+      tags: [Public]
+      summary: Check authentication mode and caller authorization status
+      security: []
+      responses:
+        '200':
+          description: Auth mode and caller authentication state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatus'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Public]
+      summary: Verify api.secret for dashboard connection checks
+      description: |
+        Accepts `secret` (or legacy fallback field `password`). Does **not** issue cookies or
+        session tokens — clients pass `Authorization: Bearer <api.secret>` on subsequent requests.
+        When `auth_mode` is `"none"`, only loopback callers receive `200 OK`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                secret:
+                  type: string
+                password:
+                  type: string
+                  description: Fallback alias for `secret`
+      responses:
+        '200':
+          description: Secret accepted (or loopback caller with auth_mode=none)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  authenticated:
+                    type: boolean
+                    example: true
+                  auth_mode:
+                    type: string
+                    enum: [none, secret]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/events:
+    get:
+      tags: [Overview]
+      summary: Server-Sent Events (SSE) real-time stream
+      description: |
+        Streams live events (`overview`, `node_state`, `event`, `log`) with an immediate initial
+        `overview` frame and `: ping` keepalives every 20 seconds. Accepts either
+        `Authorization: Bearer <api.secret>` or `?token=<api.secret>` fallback.
+      security:
+        - bearerAuth: []
+        - apiSecretQuery: []
+      parameters:
+        - name: token
+          in: query
+          required: false
+          description: Optional API secret fallback when Authorization header cannot be set
+          schema:
+            type: string
+      responses:
+        '200':
+          description: text/event-stream SSE feed
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/overview:
+    get:
+      tags: [Overview]
+      summary: Dashboard overview snapshot, recent events, runtimes, and engine status
+      responses:
+        '200':
+          description: Overview payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/OverviewSnapshot'
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Event'
+                  runtimes:
+                    type: object
+                    additionalProperties:
+                      $ref: '#/components/schemas/RuntimeInfo'
+                  engine_ready:
+                    type: boolean
+                  engine_version:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/telemetry/history:
+    get:
+      tags: [Overview]
+      summary: Query downsampled historical traffic, RTT, loss, and FEC samples
+      parameters:
+        - name: node_id
+          in: query
+          required: false
+          description: Node ID (`0` or omitted queries global aggregated samples)
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: minutes
+          in: query
+          required: false
+          description: Lookback window in minutes (clamped to `60` if `<=0` or `>10080`)
+          schema:
+            type: integer
+            default: 60
+            minimum: 1
+            maximum: 10080
+      responses:
+        '200':
+          description: Ordered list of traffic/telemetry samples (up to 720 records)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TrafficSample'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/config/yaml:
+    get:
+      tags: [Config]
+      summary: Read current config.yaml (or export YAML snapshot from SQLite)
+      responses:
+        '200':
+          description: Active config path and YAML content
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path:
+                    type: string
+                  yaml:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/exports/run:
+    post:
+      tags: [Config]
+      summary: Execute all declarative static export rules configured in `exports`
+      responses:
+        '200':
+          description: Generated files metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ExportedFile'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes:
+    get:
+      tags: [Nodes]
+      summary: List all nodes (redacted) with runtime state and live telemetry
+      responses:
+        '200':
+          description: Node list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/NodeView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Nodes]
+      summary: Create a node and allocate persistent SOCKS5/control ports
+      description: Triggers YAML write-back and static exports after creation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeInput'
+      responses:
+        '201':
+          description: Created node view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/nodes/import:
+    post:
+      tags: [Nodes]
+      summary: Preview or batch-import tsubasa:// URIs, Base64 lists, or Yamabiko TOML
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                  description: Single/multi-line `tsubasa://` URIs, Base64 blob, or Yamabiko TOML
+                group_name:
+                  type: string
+                preview:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Preview result when `preview` is true
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ParsedNode'
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                  count:
+                    type: integer
+        '201':
+          description: Import result when `preview` is false
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NodeView'
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+                  count:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes/batch:
+    post:
+      tags: [Nodes]
+      summary: Perform a batch action on multiple nodes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids, action]
+              properties:
+                ids:
+                  type: array
+                  items:
+                    type: integer
+                    format: int64
+                action:
+                  type: string
+                  enum: [start, stop, restart, delete, enable, disable]
+      responses:
+        '200':
+          description: Per-node outcome map (`"ok"` or error message)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: object
+                    additionalProperties:
+                      type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Nodes]
+      summary: Get single node details (redacted), runtime info, and telemetry
+      responses:
+        '200':
+          description: Node view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Nodes]
+      summary: Update a node (omitted password preserves existing secret; running nodes auto-restart)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeInput'
+      responses:
+        '200':
+          description: Updated node view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Nodes]
+      summary: Stop process/frontend, delete node, and reclaim ports
+      responses:
+        '200':
+          $ref: '#/components/responses/StatusOK'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/nodes/{id}/duplicate:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Duplicate an existing node as a static node with newly allocated ports
+      responses:
+        '201':
+          description: Duplicated node view
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/nodes/{id}/start:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Start a node instance (and unified gateway frontend when required)
+      responses:
+        '200':
+          description: Updated runtime info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes/{id}/stop:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Stop a node instance (keeps frontend bound only in on_demand mode)
+      responses:
+        '200':
+          description: Updated runtime info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes/{id}/restart:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Restart a node instance
+      responses:
+        '200':
+          description: Updated runtime info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeInfo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/nodes/{id}/test:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Run TCP HTTP and SOCKS5 UDP ASSOCIATE probes through the node's local loopback backend
+      description: Probes use the node's non-TLS loopback backend address so tests succeed even when frontend TLS is enabled.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                probe_url:
+                  type: string
+                udp_target:
+                  type: string
+                udp_mode:
+                  type: string
+                  enum: [dns, echo]
+                  default: dns
+      responses:
+        '200':
+          description: Probe result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProbeResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/nodes/{id}/speedtest:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Nodes]
+      summary: Run bounded download speedtest (max 10 MiB / 12s) through the node's local loopback backend
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                speed_url:
+                  type: string
+      responses:
+        '200':
+          description: Speedtest result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  node_id:
+                    type: integer
+                    format: int64
+                  download_mbps:
+                    type: number
+                    format: double
+                  tested_at:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /api/v1/nodes/{id}/toml:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Nodes]
+      summary: Preview rendered single-node Yamabiko exits TOML (contains no node password)
+      responses:
+        '200':
+          description: TOML preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  toml:
+                    type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/nodes/{id}/share:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+      - name: qr
+        in: query
+        required: false
+        description: Set to `1` to return a 256px PNG QR code instead of JSON
+        schema:
+          type: string
+          enum: ['0', '1']
+    get:
+      tags: [Nodes]
+      summary: Get tsubasa:// share URI or PNG QR code
+      responses:
+        '200':
+          description: Share URI JSON or PNG QR image
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  uri:
+                    type: string
+                  name:
+                    type: string
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/nodes/{id}/logs:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          default: 200
+    get:
+      tags: [Nodes]
+      summary: Query recent redacted logs for a node
+      responses:
+        '200':
+          description: Log entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LogEntry'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/subscriptions:
+    get:
+      tags: [Subscriptions]
+      summary: List upstream subscription feeds
+      responses:
+        '200':
+          description: Subscription list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Subscription'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Subscriptions]
+      summary: Create an upstream subscription feed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionInput'
+      responses:
+        '201':
+          description: Created subscription
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subscription'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/subscriptions/refresh-all:
+    post:
+      tags: [Subscriptions]
+      summary: Refresh all enabled upstream subscription feeds
+      responses:
+        '200':
+          description: Refresh results for each enabled feed
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RefreshResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/subscriptions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    put:
+      tags: [Subscriptions]
+      summary: Update an upstream subscription feed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionInput'
+      responses:
+        '200':
+          description: Updated subscription
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Subscription'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Subscriptions]
+      summary: Delete an upstream subscription feed
+      responses:
+        '200':
+          $ref: '#/components/responses/StatusOK'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/subscriptions/{id}/refresh:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Subscriptions]
+      summary: Manually refresh one upstream subscription feed
+      description: Performs incremental sync with empty-list/error rollback; re-runs static exports on success.
+      responses:
+        '200':
+          description: Refresh succeeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          description: Upstream fetch or parse failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshResult'
+
+  /api/v1/subscriptions/{id}/history:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    get:
+      tags: [Subscriptions]
+      summary: List last 50 refresh history entries for a subscription feed
+      responses:
+        '200':
+          description: History entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SubscriptionHistory'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/export/preview:
+    get:
+      tags: [Export]
+      summary: Preview rendered client config, subscription URL, and provider snippet
+      parameters:
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [clash, mihomo, provider, provider-snippet, verge, verge-js, v2ray, singbox]
+            default: clash
+        - name: mode
+          in: query
+          required: false
+          description: Defaults to configured `exposure_mode`
+          schema:
+            type: string
+            enum: [local, lan, public]
+        - name: device_id
+          in: query
+          required: false
+          description: Optional enabled device ID whose credentials & sub_token are embedded
+          schema:
+            type: integer
+            format: int64
+        - name: user
+          in: query
+          required: false
+          description: Optional enabled username (used when `device_id` is omitted)
+          schema:
+            type: string
+        - name: group
+          in: query
+          required: false
+          description: Target policy group for `verge`/`verge-js` extend script
+          schema:
+            type: string
+        - name: provider
+          in: query
+          required: false
+          description: Optional proxy-provider name
+          schema:
+            type: string
+        - name: inline
+          in: query
+          required: false
+          description: Set to `1` for inline mode in `verge`/`verge-js`
+          schema:
+            type: string
+            enum: ['0', '1']
+      responses:
+        '200':
+          description: Export preview payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportPreview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/export/qr:
+    get:
+      tags: [Export]
+      summary: Render a 256px PNG QR code for a URL
+      security:
+        - bearerAuth: []
+        - apiSecretQuery: []
+      parameters:
+        - name: url
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: token
+          in: query
+          required: false
+          description: Optional API secret fallback when Authorization header cannot be set
+          schema:
+            type: string
+      responses:
+        '200':
+          description: QR code PNG image
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/devices:
+    get:
+      tags: [Devices]
+      summary: List authorized proxy users / devices
+      responses:
+        '200':
+          description: Device list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Device'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Devices]
+      summary: Create an authorized proxy user / device
+      description: |
+        Accepts `name` (or alias `username`, matching `[A-Za-z0-9_-]{1,64}`).
+        If `password` is provided, it must be either a valid `yb_` key or at least 6 characters;
+        if omitted, a 256-bit `yb_` key is auto-generated. If `sub_token` is omitted, a random
+        48-char hex token is generated. Automatically hot-syncs access rules (or restarts running
+        nodes if switching between direct Yamabiko and unified gateway mode).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                username:
+                  type: string
+                  description: Alias for `name`
+                password:
+                  type: string
+                  description: Custom password (>=6 chars) or valid `yb_` key; omit to auto-generate `yb_`
+                sub_token:
+                  type: string
+                  description: Optional custom subscription token
+                note:
+                  type: string
+                enabled:
+                  type: boolean
+                  default: true
+      responses:
+        '201':
+          description: Created device / proxy user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/devices/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    put:
+      tags: [Devices]
+      summary: Update a proxy user / device
+      description: |
+        Refuses disabling the last enabled user when `exposure_mode` is `"public"`.
+        Automatically restarts running nodes if `NeedsFrontendGateway` flips.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+                enabled:
+                  type: boolean
+                password:
+                  type: string
+                  description: Custom password (>=6 chars) or valid `yb_` key (ignored if empty)
+                sub_token:
+                  type: string
+      responses:
+        '200':
+          description: Updated device
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Devices]
+      summary: Revoke and delete a proxy user / device
+      description: Refuses deleting the last enabled user with credentials when `exposure_mode` is `"public"`.
+      responses:
+        '200':
+          $ref: '#/components/responses/StatusOK'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/devices/{id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/IDParam'
+    post:
+      tags: [Devices]
+      summary: Rotate a device's credential (to a new yb_ key) and subscription token
+      responses:
+        '200':
+          description: Updated device with new credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/network/interfaces:
+    get:
+      tags: [Devices]
+      summary: List selectable non-loopback local network interface addresses (IPv4 first)
+      responses:
+        '200':
+          description: Network interface list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LANInterface'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/engine/status:
+    get:
+      tags: [Engine]
+      summary: Get active Yamabiko engine, installed versions, OS/arch, and detected path
+      responses:
+        '200':
+          description: Engine status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  active_path:
+                    type: string
+                  active_version:
+                    type: string
+                  os:
+                    type: string
+                  arch:
+                    type: string
+                  versions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EngineVersion'
+                  detected_path:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/engine/releases:
+    get:
+      tags: [Engine]
+      summary: Query recent official AFK-in-RL/yamabiko GitHub Releases
+      responses:
+        '200':
+          description: Release list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ReleaseInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /api/v1/engine/install:
+    post:
+      tags: [Engine]
+      summary: Download, SHA-256 verify, and install an official Yamabiko release
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tag_name]
+              properties:
+                tag_name:
+                  type: string
+                  example: v310.29
+                activate:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Installed engine version record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+
+  /api/v1/engine/activate:
+    post:
+      tags: [Engine]
+      summary: Switch active Yamabiko engine version
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version:
+                  type: string
+      responses:
+        '200':
+          description: Activated engine version record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/engine/import-local:
+    post:
+      tags: [Engine]
+      summary: Register and verify a local Yamabiko executable path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                activate:
+                  type: boolean
+                  default: false
+      responses:
+        '200':
+          description: Registered engine version record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/engine/versions/{version}:
+    parameters:
+      - name: version
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      tags: [Engine]
+      summary: Remove a non-active engine version record
+      responses:
+        '200':
+          $ref: '#/components/responses/StatusOK'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/logs:
+    get:
+      tags: [Logs]
+      summary: Query redacted manager or node logs
+      parameters:
+        - name: node_id
+          in: query
+          required: false
+          description: Node ID (`0` or omitted returns global logs)
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 300
+      responses:
+        '200':
+          description: Log entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LogEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Logs]
+      summary: Clear in-memory and file logs for global or a specific node
+      parameters:
+        - name: node_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            default: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/StatusOK'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/logs/download:
+    get:
+      tags: [Logs]
+      summary: Download raw redacted log file
+      security:
+        - bearerAuth: []
+        - apiSecretQuery: []
+      parameters:
+        - name: node_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: token
+          in: query
+          required: false
+          description: Optional API secret fallback when Authorization header cannot be set
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Log file attachment (`tsubasa-manager.log` or `node-<id>.log`)
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/settings:
+    get:
+      tags: [Settings]
+      summary: Get current manager settings
+      description: "`api_secret` is always omitted (cleared) in responses."
+      responses:
+        '200':
+          description: Manager settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Settings]
+      summary: Update manager settings (overlay merge, dynamic reload, and YAML write-back)
+      description: |
+        Performs an overlay merge onto existing settings:
+        - `global_sub_token` is preserved (rotate via `POST /api/v1/settings/rotate-sub-token`).
+        - `api_secret` is preserved when omitted or empty; set `clear_api_secret: true` to clear it
+          (rejected if `api_enabled: true` and `web_listen` is non-loopback).
+        - Switching `exposure_mode` to `"public"` requires at least one enabled user with credentials.
+        - Re-syncs TLS config, restarts the subscription listener if its effective address changes,
+          restarts running nodes/frontends when exposure/TLS/bind/startup settings change, writes
+          back `config.yaml`, and runs static `exports`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettingsUpdate'
+      responses:
+        '200':
+          description: Updated settings (`api_secret` cleared)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Settings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/settings/rotate-sub-token:
+    post:
+      tags: [Settings]
+      summary: Rotate the global subscription token
+      responses:
+        '200':
+          description: New global subscription token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  global_sub_token:
+                    type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/clash:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download full Clash-compatible YAML subscription
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: Clash YAML subscription
+          headers:
+            Profile-Update-Interval:
+              schema: { type: string, example: '1' }
+            Subscription-Userinfo:
+              schema: { type: string, example: 'upload=0; download=0; total=0' }
+            Cache-Control:
+              schema: { type: string, example: no-store }
+          content:
+            text/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/mihomo:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download full Mihomo YAML subscription (includes tun.route-exclude-address)
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: Mihomo YAML subscription
+          content:
+            text/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/provider:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download Clash/Mihomo Proxy Provider YAML (proxies list only)
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: Proxy Provider YAML
+          content:
+            text/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/verge.js:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download idempotent Clash Verge Rev JavaScript extend script
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: JavaScript extend script
+          content:
+            application/javascript:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/v2ray:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download Base64-encoded v2rayNG socks:// URI list
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: Base64 text subscription
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /sub/singbox:
+    servers:
+      - url: http://127.0.0.1:18081
+        description: Independent Subscription server
+    get:
+      tags: [SubscriptionServer]
+      summary: Download sing-box v1.12+/v1.14 JSON configuration
+      description: |
+        Emits `type: "socks"` (`version: "5"`) when TLS is disabled, or `type: "http"` with
+        `tls.enabled: true` (HTTP CONNECT over TLS, TCP only) when TLS is enabled, because
+        sing-box native `socks` outbound does not support TLS.
+      security:
+        - subTokenQuery: []
+      parameters:
+        - $ref: '#/components/parameters/SubToken'
+        - $ref: '#/components/parameters/SubMode'
+        - $ref: '#/components/parameters/SubGroup'
+        - $ref: '#/components/parameters/SubProvider'
+        - $ref: '#/components/parameters/SubInline'
+      responses:
+        '200':
+          description: sing-box JSON configuration
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Clash-style Controller API secret (`Authorization: Bearer <api.secret>`).
+        Not required for loopback callers when `api.secret` is empty (`auth_mode: "none"`).
+    apiSecretQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Fallback `?token=<api.secret>` permitted only on `/api/v1/events`,
+        `/api/v1/logs/download`, and `/api/v1/export/qr` when `Authorization` header is absent.
+        Subscription tokens are rejected here.
+    subTokenQuery:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Global subscription token (`global_sub_token`) or enabled device `sub_token`.
+        Strictly isolated from Controller API `api.secret`. In `lan`/`public` mode, credentials
+        are embedded only when authenticated with a device `sub_token`.
+
+  parameters:
+    IDParam:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    SubToken:
+      name: token
+      in: query
+      required: true
+      description: Global subscription token or enabled device `sub_token`
+      schema:
+        type: string
+    SubMode:
+      name: mode
+      in: query
+      required: false
+      description: Override exposure mode (`local`, `lan`, or `public`); defaults automatically based on settings and token scope
+      schema:
+        type: string
+        enum: [local, lan, public]
+    SubGroup:
+      name: group
+      in: query
+      required: false
+      description: Target policy group for `/sub/verge.js`
+      schema:
+        type: string
+    SubProvider:
+      name: provider
+      in: query
+      required: false
+      description: Optional proxy-provider name
+      schema:
+        type: string
+    SubInline:
+      name: inline
+      in: query
+      required: false
+      description: Set to `1` for inline mode in `/sub/verge.js`
+      schema:
+        type: string
+        enum: ['0', '1']
+
+  responses:
+    StatusOK:
+      description: Operation succeeded
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              status:
+                type: string
+                example: ok
+    BadRequest:
+      description: Invalid request or validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid credential
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: Duplicate name/URL or port allocation conflict
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    BadGateway:
+      description: Upstream operation failed
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+
+    MetaInfo:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        version:
+          type: string
+          example: 0.2.0
+        api_version:
+          type: string
+          example: '1'
+        auth_mode:
+          type: string
+          enum: [none, secret]
+        exposure_mode:
+          type: string
+          enum: [local, lan, public]
+        tls_enabled:
+          type: boolean
+        tls_fingerprint:
+          type: string
+          description: Lowercase SHA-256 hex fingerprint of active gateway TLS certificate
+        engine_ready:
+          type: boolean
+        engine_version:
+          type: string
+        config_path:
+          type: string
+        external_ui_ready:
+          type: boolean
+        capabilities:
+          type: array
+          items:
+            type: string
+          example: [config_writeback, tls_socks, external_ui, static_exports, public_bridge]
+        os:
+          type: string
+        arch:
+          type: string
+
+    AuthStatus:
+      type: object
+      properties:
+        auth_mode:
+          type: string
+          enum: [none, secret]
+        secret_required:
+          type: boolean
+        initialized:
+          type: boolean
+          example: true
+        authenticated:
+          type: boolean
+
+    ExportedFile:
+      type: object
+      properties:
+        format:
+          type: string
+          enum: [clash, mihomo, provider, verge-js, verge, v2ray, singbox]
+        output:
+          type: string
+        mode:
+          type: string
+          enum: [local, lan, public]
+        user:
+          type: string
+        bytes:
+          type: integer
+
+    ExportRule:
+      type: object
+      required: [format, output]
+      properties:
+        format:
+          type: string
+          enum: [clash, mihomo, provider, verge-js, verge, v2ray, singbox]
+        output:
+          type: string
+        mode:
+          type: string
+          enum: [local, lan, public]
+        user:
+          type: string
+        target_group:
+          type: string
+        inline:
+          type: boolean
+
+    RuntimeInfo:
+      type: object
+      properties:
+        node_id:
+          type: integer
+          format: int64
+        state:
+          type: string
+          enum: [stopped, starting, running, sleeping, error]
+        pid:
+          type: integer
+        started_at:
+          type: string
+        uptime_sec:
+          type: integer
+          format: int64
+        restart_count:
+          type: integer
+        last_error:
+          type: string
+        rss_bytes:
+          type: integer
+          format: uint64
+        control_addr:
+          type: string
+        backend_socks:
+          type: string
+        on_demand:
+          type: boolean
+
+    HopSnapshot:
+      type: object
+      properties:
+        hop:
+          type: integer
+        min_rtt_ms:
+          type: number
+          format: double
+        loss_pct:
+          type: number
+          format: double
+        btlbw_mbps:
+          type: number
+          format: double
+        window_lo:
+          type: integer
+        window_hi:
+          type: integer
+
+    PathSnapshot:
+      type: object
+      properties:
+        id:
+          type: integer
+        active:
+          type: boolean
+        dead:
+          type: boolean
+        rtt_ms:
+          type: integer
+          format: int64
+        loss:
+          type: number
+          format: double
+          nullable: true
+        sent:
+          type: integer
+          format: uint64
+        received:
+          type: integer
+          format: uint64
+
+    NodeTelemetry:
+      type: object
+      properties:
+        node_id:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+        rate_up:
+          type: number
+          format: double
+        rate_down:
+          type: number
+          format: double
+        bytes_up:
+          type: integer
+          format: uint64
+        bytes_down:
+          type: integer
+          format: uint64
+        rtt_ms:
+          type: number
+          format: double
+        min_rtt_ms:
+          type: number
+          format: double
+        btlbw_mbps:
+          type: number
+          format: double
+        raw_loss_pct:
+          type: number
+          format: double
+        residual_loss_note:
+          type: string
+        fec_target:
+          type: number
+          format: double
+        delivered:
+          type: integer
+          format: uint64
+        recovered:
+          type: integer
+          format: uint64
+        fec_recovery_ratio:
+          type: number
+          format: double
+        window_lo:
+          type: integer
+        window_hi:
+          type: integer
+        max_wire:
+          type: integer
+        secured:
+          type: boolean
+        path_count:
+          type: integer
+        paths:
+          type: array
+          items:
+            $ref: '#/components/schemas/PathSnapshot'
+        hops:
+          type: array
+          items:
+            $ref: '#/components/schemas/HopSnapshot'
+
+    OverviewSnapshot:
+      type: object
+      properties:
+        ts:
+          type: integer
+          format: int64
+        total_nodes:
+          type: integer
+        online_nodes:
+          type: integer
+        sleeping_nodes:
+          type: integer
+        error_nodes:
+          type: integer
+        rate_up:
+          type: number
+          format: double
+        rate_down:
+          type: number
+          format: double
+        today_up:
+          type: integer
+          format: uint64
+        today_down:
+          type: integer
+          format: uint64
+        memory_bytes:
+          type: integer
+          format: uint64
+        total_delivered:
+          type: integer
+          format: uint64
+        total_recovered:
+          type: integer
+          format: uint64
+        avg_rtt_ms:
+          type: number
+          format: double
+        avg_loss_pct:
+          type: number
+          format: double
+        nodes:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/NodeTelemetry'
+
+    TrafficSample:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        node_id:
+          type: integer
+          format: int64
+        ts:
+          type: integer
+          format: int64
+        bytes_up:
+          type: integer
+          format: uint64
+        bytes_down:
+          type: integer
+          format: uint64
+        rate_up:
+          type: number
+          format: double
+        rate_down:
+          type: number
+          format: double
+        rtt_ms:
+          type: number
+          format: double
+        loss_pct:
+          type: number
+          format: double
+        delivered:
+          type: integer
+          format: uint64
+        recovered:
+          type: integer
+          format: uint64
+
+    Event:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        level:
+          type: string
+        source:
+          type: string
+        node_id:
+          type: integer
+          format: int64
+        message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    NodeBase:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        custom_name:
+          type: boolean
+        region:
+          type: string
+        group_name:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        sort_order:
+          type: integer
+        enabled:
+          type: boolean
+        subscription_id:
+          type: integer
+          format: int64
+          nullable: true
+        source_key:
+          type: string
+        server_host:
+          type: string
+        server_port:
+          type: integer
+        has_password:
+          type: boolean
+        transport:
+          type: string
+          enum: [udp, tcp, auto, faketcp, faketcp-auto]
+        obfs_enabled:
+          type: boolean
+        obfs_prefix:
+          type: string
+          enum: [tls, none]
+        look:
+          type: string
+          enum: ['', quic, tls]
+        look_name:
+          type: string
+        tcp_sni:
+          type: string
+        tcp_insecure:
+          type: boolean
+        fec_enabled:
+          type: boolean
+        cc_enabled:
+          type: boolean
+        has_via:
+          type: boolean
+        paths:
+          type: integer
+        mtu:
+          type: integer
+        tun_mtu:
+          type: integer
+        tun_addr:
+          type: string
+        fec_gen:
+          type: integer
+        fec_min:
+          type: integer
+        fec_target:
+          type: number
+          format: double
+        fec_harq:
+          type: boolean
+        streams_tcp:
+          type: boolean
+        streams_udp:
+          type: boolean
+        reorder:
+          type: boolean
+        reorder_hold:
+          type: string
+        reorder_depth:
+          type: integer
+        keepalive:
+          type: string
+        pmtu:
+          type: boolean
+        calibrate:
+          type: boolean
+        window:
+          type: string
+        policy:
+          type: string
+        max_rate:
+          type: string
+        conn_window:
+          type: string
+        hop:
+          type: string
+        apps_smart_dns:
+          type: string
+        socks_port:
+          type: integer
+        control_port:
+          type: integer
+        import_warnings:
+          type: array
+          items:
+            type: string
+        last_tcp_ok:
+          type: boolean
+          nullable: true
+        last_tcp_rtt_ms:
+          type: integer
+          format: int64
+        last_udp_ok:
+          type: boolean
+          nullable: true
+        last_udp_rtt_ms:
+          type: integer
+          format: int64
+        last_download_mbps:
+          type: number
+          format: double
+        last_tested_at:
+          type: string
+        total_bytes_up:
+          type: integer
+          format: uint64
+        total_bytes_down:
+          type: integer
+          format: uint64
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    NodeInput:
+      allOf:
+        - $ref: '#/components/schemas/NodeBase'
+        - type: object
+          properties:
+            password:
+              type: string
+              description: Server password (stored encrypted; omitted in responses; empty preserves existing on PUT)
+            via:
+              type: string
+              description: Optional multi-hop chain string (omitted in responses)
+
+    NodeView:
+      allOf:
+        - $ref: '#/components/schemas/NodeBase'
+        - type: object
+          properties:
+            runtime:
+              $ref: '#/components/schemas/RuntimeInfo'
+            telemetry:
+              $ref: '#/components/schemas/NodeTelemetry'
+
+    ParsedNode:
+      type: object
+      properties:
+        node:
+          $ref: '#/components/schemas/NodeBase'
+        warnings:
+          type: array
+          items:
+            type: string
+
+    ProbeResult:
+      type: object
+      properties:
+        node_id:
+          type: integer
+          format: int64
+        tcp_ok:
+          type: boolean
+        tcp_rtt_ms:
+          type: integer
+          format: int64
+        tcp_error:
+          type: string
+        udp_ok:
+          type: boolean
+        udp_rtt_ms:
+          type: integer
+          format: int64
+        udp_error:
+          type: string
+        download_mbps:
+          type: number
+          format: double
+        speed_error:
+          type: string
+        tested_at:
+          type: string
+          format: date-time
+
+    SubscriptionInput:
+      type: object
+      required: [name, url]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+        enabled:
+          type: boolean
+          default: true
+        interval_minutes:
+          type: integer
+          default: 360
+
+    Subscription:
+      allOf:
+        - $ref: '#/components/schemas/SubscriptionInput'
+        - type: object
+          properties:
+            id:
+              type: integer
+              format: int64
+            last_updated:
+              type: string
+            last_status:
+              type: string
+            last_error:
+              type: string
+            node_count:
+              type: integer
+            created_at:
+              type: string
+            updated_at:
+              type: string
+
+    SubscriptionHistory:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        subscription_id:
+          type: integer
+          format: int64
+        status:
+          type: string
+        added_count:
+          type: integer
+        updated_count:
+          type: integer
+        removed_count:
+          type: integer
+        total_count:
+          type: integer
+        message:
+          type: string
+        created_at:
+          type: string
+
+    RefreshResult:
+      type: object
+      properties:
+        subscription_id:
+          type: integer
+          format: int64
+        status:
+          type: string
+        added:
+          type: integer
+        updated:
+          type: integer
+        removed:
+          type: integer
+        total:
+          type: integer
+        warnings:
+          type: array
+          items:
+            type: string
+        error:
+          type: string
+
+    ExportPreview:
+      type: object
+      properties:
+        format:
+          type: string
+        mode:
+          type: string
+          enum: [local, lan, public]
+        server_host:
+          type: string
+        tls_enabled:
+          type: boolean
+        tls_fingerprint:
+          type: string
+        sub_url:
+          type: string
+        content:
+          type: string
+        snippet:
+          type: string
+
+    Device:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        socks_key:
+          type: string
+          description: Custom proxy password or Crockford Base32 `yb_` device key
+        sub_token:
+          type: string
+        note:
+          type: string
+        enabled:
+          type: boolean
+        last_seen_at:
+          type: string
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    LANInterface:
+      type: object
+      properties:
+        name:
+          type: string
+        ip:
+          type: string
+        family:
+          type: string
+          enum: [ipv4, ipv6]
+        private:
+          type: boolean
+
+    EngineVersion:
+      type: object
+      properties:
+        version:
+          type: string
+        path:
+          type: string
+        sha256:
+          type: string
+        wire_protocol:
+          type: integer
+        fec_kernel:
+          type: string
+        source:
+          type: string
+        active:
+          type: boolean
+        installed_at:
+          type: string
+
+    ReleaseAsset:
+      type: object
+      properties:
+        name:
+          type: string
+        download_url:
+          type: string
+        size:
+          type: integer
+          format: int64
+        digest:
+          type: string
+
+    ReleaseInfo:
+      type: object
+      properties:
+        tag_name:
+          type: string
+        version:
+          type: string
+        name:
+          type: string
+        published_at:
+          type: string
+        body:
+          type: string
+        asset:
+          $ref: '#/components/schemas/ReleaseAsset'
+        checksums:
+          $ref: '#/components/schemas/ReleaseAsset'
+        compatible:
+          type: boolean
+
+    LogEntry:
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        source:
+          type: string
+        node_id:
+          type: integer
+          format: int64
+        level:
+          type: string
+        message:
+          type: string
+
+    Settings:
+      type: object
+      properties:
+        web_listen:
+          type: string
+          example: 127.0.0.1:18080
+        sub_listen:
+          type: string
+          example: 127.0.0.1:18081
+        socks_port_start:
+          type: integer
+          example: 21000
+        socks_port_end:
+          type: integer
+          example: 21999
+        control_port_start:
+          type: integer
+          example: 22000
+        control_port_end:
+          type: integer
+          example: 22999
+        startup_mode:
+          type: string
+          enum: [manual, all, on_demand]
+        idle_timeout_sec:
+          type: integer
+          minimum: 10
+          maximum: 86400
+          example: 300
+        max_retries:
+          type: integer
+          minimum: 0
+          maximum: 50
+          example: 5
+        lan_enabled:
+          type: boolean
+        lan_bind_addr:
+          type: string
+          example: 0.0.0.0
+        lan_publish_host:
+          type: string
+        socks_allow_cidrs:
+          type: array
+          items:
+            type: string
+        socks_no_key_ips:
+          type: array
+          items:
+            type: string
+        probe_url:
+          type: string
+        udp_probe_target:
+          type: string
+        speedtest_url:
+          type: string
+        allow_private_sub_urls:
+          type: boolean
+        global_sub_token:
+          type: string
+        active_engine_path:
+          type: string
+        active_engine_version:
+          type: string
+        api_enabled:
+          type: boolean
+        api_secret:
+          type: string
+          description: Always omitted in GET/PUT responses; writable on PUT
+        api_cors_origins:
+          type: array
+          items:
+            type: string
+        api_external_ui:
+          type: string
+        api_external_ui_url:
+          type: string
+        sub_enabled:
+          type: boolean
+        sub_base_url:
+          type: string
+        monitor_enabled:
+          type: boolean
+        engine_path:
+          type: string
+        engine_auto_download:
+          type: boolean
+        engine_version:
+          type: string
+        exposure_mode:
+          type: string
+          enum: [local, lan, public]
+        tls_enabled:
+          type: boolean
+        tls_cert_file:
+          type: string
+        tls_key_file:
+          type: string
+        tls_self_signed:
+          type: boolean
+        tls_sni:
+          type: string
+        exports:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExportRule'
+
+    SettingsUpdate:
+      allOf:
+        - $ref: '#/components/schemas/Settings'
+        - type: object
+          properties:
+            clear_api_secret:
+              type: boolean
+              description: Set true to explicitly clear `api_secret` (only allowed for loopback `web_listen` or when `api_enabled` is false)

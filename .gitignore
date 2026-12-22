@@ -29,9 +29,9 @@ go.work.sum
 .master.key
 data/
 logs/
+out/
+*.local.yaml
 
 # Frontend build and dependencies
-web/node_modules/
-web/dist/
-internal/webembed/dist/*
-!internal/webembed/dist/.gitkeep
+dashboard/node_modules/
+dashboard/dist/

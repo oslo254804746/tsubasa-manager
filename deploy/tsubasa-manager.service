@@ -7,7 +7,12 @@ Wants=network-online.target
 Type=simple
 User=tsubasa
 WorkingDirectory=/var/lib/tsubasa-manager
-ExecStart=/usr/local/bin/tsubasa-manager -data /var/lib/tsubasa-manager -no-browser
+# Auto-discovers ./config.yaml or /var/lib/tsubasa-manager/config.yaml by default.
+ExecStart=/usr/local/bin/tsubasa-manager -data /var/lib/tsubasa-manager
+# To use a config file under /etc instead (ensure it exists before starting):
+# ExecStart=/usr/local/bin/tsubasa-manager -config /etc/tsubasa-manager/config.yaml -data /var/lib/tsubasa-manager
+# Optional environment file (e.g. TSUBASA_API_SECRET=...):
+# EnvironmentFile=-/etc/tsubasa-manager/env
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true

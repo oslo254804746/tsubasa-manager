@@ -14,32 +14,64 @@ const (
 	StartupManual   = "manual"
 	StartupAll      = "all"
 	StartupOnDemand = "on_demand"
+
+	ExposureLocal  = "local"
+	ExposureLAN    = "lan"
+	ExposurePublic = "public"
 )
+
+// ExportRule defines a declarative client configuration export target.
+type ExportRule struct {
+	Format      string `json:"format" yaml:"format"`
+	Output      string `json:"output" yaml:"output"`
+	Mode        string `json:"mode,omitempty" yaml:"mode,omitempty"`
+	User        string `json:"user,omitempty" yaml:"user,omitempty"`
+	TargetGroup string `json:"target_group,omitempty" yaml:"target_group,omitempty"`
+	Inline      bool   `json:"inline,omitempty" yaml:"inline,omitempty"`
+}
 
 // Settings holds persisted manager configuration.
 type Settings struct {
-	WebListen           string   `json:"web_listen"`
-	SubListen           string   `json:"sub_listen"`
-	SocksPortStart      int      `json:"socks_port_start"`
-	SocksPortEnd        int      `json:"socks_port_end"`
-	ControlPortStart    int      `json:"control_port_start"`
-	ControlPortEnd      int      `json:"control_port_end"`
-	StartupMode         string   `json:"startup_mode"`
-	IdleTimeoutSec      int      `json:"idle_timeout_sec"`
-	MaxRetries          int      `json:"max_retries"`
-	LANEnabled          bool     `json:"lan_enabled"`
-	LANBindAddr         string   `json:"lan_bind_addr"`
-	LANPublishHost      string   `json:"lan_publish_host"`
-	SocksAllowCIDRs     []string `json:"socks_allow_cidrs"`
-	SocksNoKeyIPs       []string `json:"socks_no_key_ips"`
-	ProbeURL            string   `json:"probe_url"`
-	UDPProbeTarget      string   `json:"udp_probe_target"`
-	SpeedtestURL        string   `json:"speedtest_url"`
-	AllowPrivateSubURLs bool     `json:"allow_private_sub_urls"`
-	GlobalSubToken      string   `json:"global_sub_token,omitempty"`
-	AdminPasswordHash   string   `json:"-"`
-	ActiveEnginePath    string   `json:"active_engine_path"`
-	ActiveEngineVersion string   `json:"active_engine_version"`
+	WebListen           string       `json:"web_listen"`
+	SubListen           string       `json:"sub_listen"`
+	SocksPortStart      int          `json:"socks_port_start"`
+	SocksPortEnd        int          `json:"socks_port_end"`
+	ControlPortStart    int          `json:"control_port_start"`
+	ControlPortEnd      int          `json:"control_port_end"`
+	StartupMode         string       `json:"startup_mode"`
+	IdleTimeoutSec      int          `json:"idle_timeout_sec"`
+	MaxRetries          int          `json:"max_retries"`
+	LANEnabled          bool         `json:"lan_enabled"`
+	LANBindAddr         string       `json:"lan_bind_addr"`
+	LANPublishHost      string       `json:"lan_publish_host"`
+	SocksAllowCIDRs     []string     `json:"socks_allow_cidrs"`
+	SocksNoKeyIPs       []string     `json:"socks_no_key_ips"`
+	ProbeURL            string       `json:"probe_url"`
+	UDPProbeTarget      string       `json:"udp_probe_target"`
+	SpeedtestURL        string       `json:"speedtest_url"`
+	AllowPrivateSubURLs bool         `json:"allow_private_sub_urls"`
+	GlobalSubToken      string       `json:"global_sub_token,omitempty"`
+	AdminPasswordHash   string       `json:"-"`
+	ActiveEnginePath    string       `json:"active_engine_path"`
+	ActiveEngineVersion string       `json:"active_engine_version"`
+	APIEnabled          bool         `json:"api_enabled"`
+	APISecret           string       `json:"api_secret,omitempty"`
+	APICORSOrigins      []string     `json:"api_cors_origins"`
+	APIExternalUI       string       `json:"api_external_ui"`
+	APIExternalUIURL    string       `json:"api_external_ui_url"`
+	SubEnabled          bool         `json:"sub_enabled"`
+	SubBaseURL          string       `json:"sub_base_url"`
+	MonitorEnabled      bool         `json:"monitor_enabled"`
+	EnginePath          string       `json:"engine_path"`
+	EngineAutoDownload  bool         `json:"engine_auto_download"`
+	EngineVersion       string       `json:"engine_version"`
+	ExposureMode        string       `json:"exposure_mode"`
+	TLSEnabled          bool         `json:"tls_enabled"`
+	TLSCertFile         string       `json:"tls_cert_file"`
+	TLSKeyFile          string       `json:"tls_key_file"`
+	TLSSelfSigned       bool         `json:"tls_self_signed"`
+	TLSSNI              string       `json:"tls_sni"`
+	Exports             []ExportRule `json:"exports"`
 }
 
 // DefaultSettings returns safe loopback-first defaults.
@@ -63,25 +95,103 @@ func DefaultSettings() Settings {
 		UDPProbeTarget:      "1.1.1.1:53",
 		SpeedtestURL:        "https://speed.cloudflare.com/__down?bytes=10000000",
 		AllowPrivateSubURLs: false,
+		APIEnabled:          true,
+		APICORSOrigins:      []string{"*"},
+		SubEnabled:          true,
+		MonitorEnabled:      true,
+		EngineVersion:       "latest",
+		ExposureMode:        ExposureLocal,
+		Exports:             []ExportRule{},
 	}
 }
 
-// EffectiveSubListen returns the subscription server bind address based on LANEnabled.
+// Normalize reconciles ExposureMode/LANEnabled and fills safe non-nil defaults.
+func (s *Settings) Normalize() {
+	s.ExposureMode = strings.ToLower(strings.TrimSpace(s.ExposureMode))
+	if s.ExposureMode == "" {
+		if s.LANEnabled {
+			s.ExposureMode = ExposureLAN
+		} else {
+			s.ExposureMode = ExposureLocal
+		}
+	}
+	s.LANEnabled = s.ExposureMode == ExposureLAN || s.ExposureMode == ExposurePublic
+	if s.SocksAllowCIDRs == nil {
+		s.SocksAllowCIDRs = []string{}
+	}
+	if s.SocksNoKeyIPs == nil {
+		s.SocksNoKeyIPs = []string{}
+	}
+	if s.APICORSOrigins == nil {
+		s.APICORSOrigins = []string{"*"}
+	}
+	if s.Exports == nil {
+		s.Exports = []ExportRule{}
+	}
+	if strings.TrimSpace(s.EngineVersion) == "" {
+		s.EngineVersion = "latest"
+	}
+	if strings.TrimSpace(s.LANBindAddr) == "" {
+		s.LANBindAddr = "0.0.0.0"
+	}
+	if strings.TrimSpace(s.WebListen) == "" {
+		s.WebListen = "127.0.0.1:18080"
+	}
+	if strings.TrimSpace(s.SubListen) == "" {
+		s.SubListen = "127.0.0.1:18081"
+	}
+}
+
+// IsLoopbackListen reports whether a host:port (or bare host) listens exclusively on loopback.
+func IsLoopbackListen(addr string) bool {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
+func (s Settings) effectiveExposure() string {
+	m := strings.ToLower(strings.TrimSpace(s.ExposureMode))
+	if m == "" {
+		if s.LANEnabled {
+			return ExposureLAN
+		}
+		return ExposureLocal
+	}
+	return m
+}
+
+// EffectiveSubListen returns the subscription server bind address based on ExposureMode/LANEnabled.
 func (s Settings) EffectiveSubListen() string {
+	mode := s.effectiveExposure()
+	exposed := mode == ExposureLAN || mode == ExposurePublic
 	host, port, err := net.SplitHostPort(s.SubListen)
 	if err != nil {
-		if s.LANEnabled {
+		if exposed {
 			return net.JoinHostPort(orDefault(s.LANBindAddr, "0.0.0.0"), "18081")
 		}
 		return "127.0.0.1:18081"
 	}
-	if !s.LANEnabled {
+	if !exposed {
 		return net.JoinHostPort("127.0.0.1", port)
 	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
-		return net.JoinHostPort(orDefault(s.LANBindAddr, "0.0.0.0"), port)
-	}
-	if strings.EqualFold(host, "localhost") {
+	if strings.TrimSpace(host) == "" || IsLoopbackListen(s.SubListen) {
 		return net.JoinHostPort(orDefault(s.LANBindAddr, "0.0.0.0"), port)
 	}
 	return s.SubListen
@@ -89,7 +199,8 @@ func (s Settings) EffectiveSubListen() string {
 
 // EffectiveSocksBindHost returns the bind IP for Yamabiko/on-demand SOCKS listeners.
 func (s Settings) EffectiveSocksBindHost() string {
-	if !s.LANEnabled {
+	mode := s.effectiveExposure()
+	if mode != ExposureLAN && mode != ExposurePublic {
 		return "127.0.0.1"
 	}
 	return orDefault(strings.TrimSpace(s.LANBindAddr), "0.0.0.0")
@@ -97,7 +208,11 @@ func (s Settings) EffectiveSocksBindHost() string {
 
 // EffectivePublishHost returns the server host advertised in exported subscriptions.
 func (s Settings) EffectivePublishHost(mode string) string {
-	if strings.EqualFold(mode, "lan") || (mode == "" && s.LANEnabled) {
+	eff := strings.ToLower(strings.TrimSpace(mode))
+	if eff == "" {
+		eff = s.effectiveExposure()
+	}
+	if eff == ExposureLAN || eff == ExposurePublic {
 		if h := strings.TrimSpace(s.LANPublishHost); h != "" {
 			return h
 		}
@@ -114,7 +229,17 @@ func (s Settings) EffectivePublishHost(mode string) string {
 	return "127.0.0.1"
 }
 
-// Validate checks port ranges, addresses, and enum values.
+var validExportFormats = map[string]bool{
+	"clash":    true,
+	"mihomo":   true,
+	"provider": true,
+	"verge-js": true,
+	"verge":    true,
+	"v2ray":    true,
+	"singbox":  true,
+}
+
+// Validate checks port ranges, addresses, TLS/API security rules, exports, and enum values.
 func (s Settings) Validate() error {
 	if s.SocksPortStart < 1024 || s.SocksPortEnd > 65535 || s.SocksPortStart >= s.SocksPortEnd {
 		return errInvalid("SOCKS 端口范围必须在 1024..65535 且起始端口小于结束端口")
@@ -134,15 +259,37 @@ func (s Settings) Validate() error {
 	if s.MaxRetries < 0 || s.MaxRetries > 50 {
 		return errInvalid("最大重试次数必须在 0..50 之间")
 	}
+	mode := strings.ToLower(strings.TrimSpace(s.ExposureMode))
+	if mode != ExposureLocal && mode != ExposureLAN && mode != ExposurePublic {
+		return errInvalid("暴露模式必须为 local、lan 或 public")
+	}
 	if _, _, err := net.SplitHostPort(s.WebListen); err != nil {
 		return errInvalid("Web 监听地址格式必须为 host:port")
+	}
+	if s.APIEnabled && !IsLoopbackListen(s.WebListen) && strings.TrimSpace(s.APISecret) == "" {
+		return errInvalid("Controller API 监听非回环地址时必须设置 api.secret")
 	}
 	if _, _, err := net.SplitHostPort(s.SubListen); err != nil {
 		return errInvalid("订阅监听地址格式必须为 host:port")
 	}
-	if s.LANEnabled && strings.TrimSpace(s.LANBindAddr) != "" {
+	if (mode == ExposureLAN || mode == ExposurePublic || s.LANEnabled) && strings.TrimSpace(s.LANBindAddr) != "" {
 		if _, err := netip.ParseAddr(strings.TrimSpace(s.LANBindAddr)); err != nil {
-			return errInvalid("局域网绑定地址必须是有效的 IP 地址")
+			return errInvalid("局域网/公网绑定地址必须是有效的 IP 地址")
+		}
+	}
+	if s.TLSEnabled {
+		hasCertPair := strings.TrimSpace(s.TLSCertFile) != "" && strings.TrimSpace(s.TLSKeyFile) != ""
+		if !hasCertPair && !s.TLSSelfSigned {
+			return errInvalid("启用 TLS 时必须同时提供 tls_cert_file 与 tls_key_file，或启用 tls_self_signed")
+		}
+	}
+	for _, exp := range s.Exports {
+		fmtName := strings.ToLower(strings.TrimSpace(exp.Format))
+		if !validExportFormats[fmtName] {
+			return errInvalid("不支持的导出格式: " + exp.Format)
+		}
+		if strings.TrimSpace(exp.Output) == "" {
+			return errInvalid("导出规则 output 不能为空")
 		}
 	}
 	for _, raw := range s.SocksAllowCIDRs {
@@ -197,14 +344,16 @@ func RandomHex(n int) (string, error) {
 
 // Paths groups runtime subdirectories under a data directory.
 type Paths struct {
-	Root     string
-	DBFile   string
-	KeyFile  string
-	Configs  string
-	Sockets  string
-	Logs     string
-	Engines  string
-	Temp     string
+	Root       string
+	DBFile     string
+	KeyFile    string
+	ConfigFile string
+	Configs    string
+	Certs      string
+	Sockets    string
+	Logs       string
+	Engines    string
+	Temp       string
 }
 
 // ResolvePaths computes directory paths under dataDir.
@@ -214,14 +363,16 @@ func ResolvePaths(dataDir string) Paths {
 		abs = dataDir
 	}
 	return Paths{
-		Root:    abs,
-		DBFile:  filepath.Join(abs, "tsubasa-manager.db"),
-		KeyFile: filepath.Join(abs, ".master.key"),
-		Configs: filepath.Join(abs, "configs"),
-		Sockets: filepath.Join(abs, "run"),
-		Logs:    filepath.Join(abs, "logs"),
-		Engines: filepath.Join(abs, "engines"),
-		Temp:    filepath.Join(abs, "tmp"),
+		Root:       abs,
+		DBFile:     filepath.Join(abs, "tsubasa-manager.db"),
+		KeyFile:    filepath.Join(abs, ".master.key"),
+		ConfigFile: filepath.Join(abs, "config.yaml"),
+		Configs:    filepath.Join(abs, "configs"),
+		Certs:      filepath.Join(abs, "certs"),
+		Sockets:    filepath.Join(abs, "run"),
+		Logs:       filepath.Join(abs, "logs"),
+		Engines:    filepath.Join(abs, "engines"),
+		Temp:       filepath.Join(abs, "tmp"),
 	}
 }
 

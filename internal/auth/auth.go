@@ -1,36 +1,30 @@
 package auth
 
 import (
-	"crypto/rand"
-	"encoding/base64"
-	"errors"
+	"crypto/sha256"
+	"crypto/subtle"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/oslo254804746/tsubasa-manager/internal/storage"
-	"golang.org/x/crypto/bcrypt"
-)
-
-const (
-	SessionCookieName = "tsubasa_session"
-	SessionTTL        = 7 * 24 * time.Hour
 )
 
 var (
 	reSocksKey   = regexp.MustCompile(`(?i)yb_[0-9a-hjkmnpqrstvwxyz]{58}`)
 	reEnvPass    = regexp.MustCompile(`(?i)(TSUBASA_PASSWORD\s*=\s*)([^\s"'&;]+)`)
+	reAPISecret  = regexp.MustCompile(`(?i)((?:TSUBASA_API_SECRET|TSUBASA_MANAGER_PASSWORD|api_secret)\s*[:=]\s*)([^\s"'&;]+)`)
+	reBearer     = regexp.MustCompile(`(?i)(bearer\s+)([^\s"'&;]+)`)
 	reQueryToken = regexp.MustCompile(`(?i)(token=)([^&\s]+)`)
 	reTsubasaURI = regexp.MustCompile(`tsubasa://([^/@\s]+)@`)
 )
 
-// Manager handles admin password hashing, session auth, independent subscription token auth, and redaction.
+// Manager handles Clash-style Controller API secret auth, independent subscription token auth, and redaction.
 type Manager struct {
 	db *storage.DB
-	mu sync.RWMutex
 }
 
 // New creates an auth manager backed by SQLite.
@@ -38,147 +32,136 @@ func New(db *storage.DB) *Manager {
 	return &Manager{db: db}
 }
 
-// InitFromEnv initializes the admin password once from TSUBASA_MANAGER_PASSWORD if not already set.
+// InitFromEnv initializes api.secret once from TSUBASA_API_SECRET (falling back to legacy
+// TSUBASA_MANAGER_PASSWORD) if no api.secret is currently configured.
 func (m *Manager) InitFromEnv() error {
-	pw := os.Getenv("TSUBASA_MANAGER_PASSWORD")
-	if pw == "" {
+	secret := strings.TrimSpace(os.Getenv("TSUBASA_API_SECRET"))
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("TSUBASA_MANAGER_PASSWORD"))
+	}
+	if secret == "" {
 		return nil
 	}
-	initialized, err := m.IsInitialized()
-	if err != nil || initialized {
-		return err
-	}
-	return m.SetupPassword(pw)
-}
-
-// IsInitialized returns true when an admin password hash is stored.
-func (m *Manager) IsInitialized() (bool, error) {
-	hash, ok, err := m.db.GetSetting("admin_password_hash")
-	if err != nil {
-		return false, err
-	}
-	return ok && hash != "", nil
-}
-
-// SetupPassword sets the initial admin password (fails if already configured).
-func (m *Manager) SetupPassword(password string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(password) < 6 {
-		return errors.New("密码长度至少为 6 位")
-	}
-	hash, ok, err := m.db.GetSetting("admin_password_hash")
+	current, err := m.db.LoadAPISecret()
 	if err != nil {
 		return err
 	}
-	if ok && hash != "" {
-		return errors.New("管理员密码已初始化")
+	if current != "" {
+		return nil
 	}
-	hashed, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	return m.db.SaveAdminPasswordHash(string(hashed))
+	return m.db.SaveAPISecret(secret)
 }
 
-// ChangePassword verifies currentPassword and updates the admin password hash.
-func (m *Manager) ChangePassword(currentPassword, newPassword string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(newPassword) < 6 {
-		return errors.New("新密码长度至少为 6 位")
+// AuthMode returns "secret" if api.secret is configured, or "none" otherwise.
+func (m *Manager) AuthMode() string {
+	secret, err := m.db.LoadAPISecret()
+	if err == nil && secret != "" {
+		return "secret"
 	}
-	if !m.verifyPasswordLocked(currentPassword) {
-		return errors.New("当前密码不正确")
-	}
-	hashed, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return err
-	}
-	return m.db.SaveAdminPasswordHash(string(hashed))
+	return "none"
 }
 
-func (m *Manager) verifyPasswordLocked(password string) bool {
-	hash, ok, err := m.db.GetSetting("admin_password_hash")
-	if err != nil || !ok || hash == "" {
+// SetAPISecret updates the configured Controller API secret.
+func (m *Manager) SetAPISecret(secret string) error {
+	return m.db.SaveAPISecret(strings.TrimSpace(secret))
+}
+
+func constantTimeEqual(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+// VerifyAPISecret compares candidate against the configured api.secret in constant time.
+// Always returns false when api.secret or candidate is empty.
+func (m *Manager) VerifyAPISecret(candidate string) bool {
+	if candidate == "" {
 		return false
 	}
-	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+	secret, err := m.db.LoadAPISecret()
+	if err != nil || secret == "" {
+		return false
+	}
+	return constantTimeEqual(secret, candidate)
 }
 
-// Login validates credentials and returns a new opaque session token and expiry.
-func (m *Manager) Login(password string) (string, time.Time, error) {
-	m.mu.RLock()
-	ok := m.verifyPasswordLocked(password)
-	m.mu.RUnlock()
-	if !ok {
-		return "", time.Time{}, errors.New("密码错误")
+// IsLoopbackRemote reports whether an HTTP Request.RemoteAddr originates from loopback.
+func IsLoopbackRemote(remoteAddr string) bool {
+	remoteAddr = strings.TrimSpace(remoteAddr)
+	if remoteAddr == "" {
+		return false
 	}
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", time.Time{}, err
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
 	}
-	tok := base64.RawURLEncoding.EncodeToString(buf)
-	exp := time.Now().UTC().Add(SessionTTL)
-	if err := m.db.CreateSession(tok, exp); err != nil {
-		return "", time.Time{}, err
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
 	}
-	return tok, exp, nil
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
 }
 
-// Logout removes the session token if present.
-func (m *Manager) Logout(tok string) {
-	if tok != "" {
-		_ = m.db.DeleteSession(tok)
+// ExtractBearerToken reads a token from the Authorization: Bearer header.
+func ExtractBearerToken(r *http.Request) string {
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if authz == "" {
+		return ""
 	}
-}
-
-// ExtractSessionToken reads the admin token from cookie or Authorization Bearer header.
-// Note: subscription tokens (?token=) are intentionally NOT accepted for admin endpoints.
-func ExtractSessionToken(r *http.Request) string {
-	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
-		if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-			return strings.TrimSpace(authz[7:])
-		}
-	}
-	if c, err := r.Cookie(SessionCookieName); err == nil && c.Value != "" {
-		return c.Value
+	if len(authz) >= 7 && strings.EqualFold(authz[:7], "bearer ") {
+		return strings.TrimSpace(authz[7:])
 	}
 	return ""
 }
 
-// AuthenticateAdmin verifies the request carries a valid admin session.
+// AuthenticateAdmin authorizes Controller API requests using Clash-style rules:
+//   - If api.secret is empty: only loopback RemoteAddr requests are permitted.
+//   - If api.secret is set: requires Authorization: Bearer <api.secret>.
+//
+// Subscription tokens (?token=) are intentionally NOT accepted here.
 func (m *Manager) AuthenticateAdmin(r *http.Request) bool {
-	tok := ExtractSessionToken(r)
-	if tok == "" {
+	return m.authenticateAdmin(r, false)
+}
+
+// AuthenticateAdminWithQuery behaves like AuthenticateAdmin, additionally permitting
+// ?token=<api.secret> when no Authorization header is provided (for SSE/download clients).
+// Subscription tokens are still NEVER accepted.
+func (m *Manager) AuthenticateAdminWithQuery(r *http.Request) bool {
+	return m.authenticateAdmin(r, true)
+}
+
+// AllowQueryToken is an alias for AuthenticateAdminWithQuery for endpoints that permit
+// ?token=<api.secret> fallback when Authorization headers cannot be attached.
+func (m *Manager) AllowQueryToken(r *http.Request) bool {
+	return m.authenticateAdmin(r, true)
+}
+
+func (m *Manager) authenticateAdmin(r *http.Request, allowQuery bool) bool {
+	secret, err := m.db.LoadAPISecret()
+	if err != nil {
 		return false
 	}
-	ok, err := m.db.ValidSession(tok)
-	return err == nil && ok
-}
-
-// SetSessionCookie writes the admin session cookie.
-func SetSessionCookie(w http.ResponseWriter, token string, expires time.Time) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    token,
-		Path:     "/",
-		Expires:  expires,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
-}
-
-// ClearSessionCookie clears the admin session cookie.
-func ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-	})
+	if secret == "" {
+		return IsLoopbackRemote(r.RemoteAddr)
+	}
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
+		tok := ExtractBearerToken(r)
+		if tok == "" {
+			return false
+		}
+		return constantTimeEqual(secret, tok)
+	}
+	if allowQuery {
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
+		if tok != "" {
+			return constantTimeEqual(secret, tok)
+		}
+	}
+	return false
 }
 
 // SubScope describes an authenticated subscription caller.
@@ -189,10 +172,13 @@ type SubScope struct {
 
 // AuthenticateSubscription validates a ?token= query parameter against either the global
 // subscription token or an enabled device's independent subscription token.
-// Admin session cookies/tokens are intentionally NOT accepted here.
+// Controller API secrets are intentionally NOT accepted here.
 func (m *Manager) AuthenticateSubscription(token string) (SubScope, bool) {
 	token = strings.TrimSpace(token)
 	if token == "" {
+		return SubScope{}, false
+	}
+	if m.VerifyAPISecret(token) {
 		return SubScope{}, false
 	}
 	if ok, err := m.db.VerifyGlobalSubToken(token); err == nil && ok {
@@ -206,7 +192,7 @@ func (m *Manager) AuthenticateSubscription(token string) (SubScope, bool) {
 	return SubScope{}, false
 }
 
-// Redact removes secrets, Yamabiko SOCKS keys, passwords, and subscription tokens from text.
+// Redact removes secrets, Yamabiko SOCKS keys, api.secret values, passwords, and subscription tokens from text.
 func Redact(line string, secrets []string) string {
 	out := line
 	for _, s := range secrets {
@@ -216,6 +202,8 @@ func Redact(line string, secrets []string) string {
 	}
 	out = reSocksKey.ReplaceAllString(out, "yb_[REDACTED]")
 	out = reEnvPass.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reAPISecret.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reBearer.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reQueryToken.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reTsubasaURI.ReplaceAllString(out, "tsubasa://[REDACTED]@")
 	return out

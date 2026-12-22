@@ -1,38 +1,52 @@
 # Tsubasa Manager
 
-**Node manager & local/LAN SOCKS5 subscription bridge for the Tsubasa protocol.**  
+**Pure-Go, Config-First Tsubasa node orchestrator, unified SOCKS5/HTTP(+TLS) gateway, and multi-client subscription bridge.**  
 [简体中文](README.md) | English | [Clash Verge Rev Guide](docs/clash-guide.md) | [Server Setup](docs/server-setup.md) | [Installation](docs/install.md)
 
-Tsubasa Manager is a single self-contained executable (Go + embedded Vue 3 / Naive UI + pure-Go SQLite) that orchestrates official **Yamabiko** external subprocesses so existing proxy clients (**Clash Verge Rev**, **Mihomo**, **OpenClash**, **v2rayNG**, **sing-box**) can use Tsubasa exits **without patching or replacing their cores**.
+Tsubasa Manager (`v0.2.0`) adopts a Clash/Mihomo-style **3-layer decoupled architecture**: a **100% pure-Go core (zero Node.js build dependency)** with `config.yaml` as the single source of truth, a unified Local / LAN / Public Bridge gateway (supporting custom username/password, `yb_` keys, and TLS 1.2+), and a standard **External Controller API ([`docs/openapi.yaml`](docs/openapi.yaml))** consumable by the optional decoupled Standard Dashboard (`dashboard/`) or any third-party tool. By orchestrating official **Yamabiko** external subprocesses, existing proxy clients (**Clash Verge Rev**, **Mihomo**, **OpenClash**, **v2rayNG**, **sing-box**) can use Tsubasa exits **without patching or replacing their cores**.
 
-> **License Boundary:** Tsubasa Manager is **MIT-licensed**. Upstream **Tsubasa** and **Yamabiko** use **PolyForm Noncommercial 1.0.0** and are **never** imported, copied, or bundled into this repository or release binaries. Yamabiko runs purely as an independent external subprocess (auto-downloaded with SHA-256 verification or imported locally in the UI). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+> **License Boundary:** Tsubasa Manager is **MIT-licensed**. Upstream **Tsubasa** and **Yamabiko** use **PolyForm Noncommercial 1.0.0** and are **never** imported, copied, or bundled into this repository or release binaries. Yamabiko runs purely as an independent external subprocess (auto-downloaded with SHA-256 verification via `engine.auto_download: true` or imported locally). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 
-## How It Works
+## 3-Layer Decoupled Architecture
 
-Because Mihomo / Clash / sing-box / v2rayNG do not natively implement `type: tsubasa`, Tsubasa Manager bridges each Tsubasa exit to a persistent local (or LAN) standard **SOCKS5** port (`21000–21999`), then automatically publishes ready-to-import client subscriptions and TUN anti-loop rules:
+Because Mihomo / Clash / sing-box / v2rayNG do not natively implement `type: tsubasa`, Tsubasa Manager bridges each Tsubasa exit to a persistent standard **SOCKS5 / HTTP CONNECT (+ optional TLS)** port (`21000–21999`), then publishes ready-to-import client subscriptions or declarative static `exports:` with TUN anti-loop rules:
 
 ```text
-Browser / Apps
-      │
-      ▼
-Clash Verge Rev / Mihomo / sing-box / v2rayNG   ◄── Auto-synced subscription (:18081, Token auth)
-      │  Standard SOCKS5 (TCP + UDP)                (includes server IP DIRECT / route-exclude-address)
-      ▼
-127.0.0.1:2100x  ──►  yamabiko subprocess       ◄── Managed by Tsubasa Manager (:18080, Session auth)
-      │  Tsubasa UDP + FEC/HARQ + Obfs              (TSUBASA_PASSWORD passed via env var only)
-      ▼
-Remote tsubasa-tun exit server (:15300)
+  Optional Standard Dashboard (dashboard/ | GitHub Pages | /ui/) / 3rd-Party TUIs
+                   │  Authorization: Bearer <api.secret>  (CORS + PNA)
+                   ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ 1. Pure-Go Core: tsubasa-manager (zero Node.js build dep)           │
+  │    - config.yaml SSOT (${ENV} expansion + AST-preserving 0600 save) │
+  │    - Controller API (:18080) & isolated Sub Server (:18081, Token)  │
+  │    - CLI: init / export / config export / status / probe / version  │
+  └────────────────────────────┬────────────────────────────────────────┘
+                               │ TSUBASA_PASSWORD env var + loopback IPC
+  ┌────────────────────────────▼────────────────────────────────────────┐
+  │ 2. Unified Frontend Gateway: local | lan | public Bridge            │
+  │    - RFC 1929 username/password + yb_ keys + HTTP Basic auth        │
+  │    - Optional TLS 1.2+ (custom cert or ECDSA P-256 self-signed)     │
+  │    - on_demand lazy start & idle reap / direct zero-hop fast path   │
+  └────────────────────────────┬────────────────────────────────────────┘
+                               │ Standard SOCKS5 (TCP + UDP)
+                               ▼
+                     yamabiko subprocess (single-node exits)
+                               │ Tsubasa UDP + FEC/HARQ + Obfs
+                               ▼
+                     Remote tsubasa-tun exit server (:15300)
 ```
 
-- **Always-on (`manual` / `all`)**: Clash talks directly to the `yamabiko` subprocess SOCKS5 port — zero extra proxy hop through Manager.
-- **On-demand (`on_demand`)**: Manager holds the stable `21000–21999` port, lazily spawns `yamabiko` on the first TCP/HTTP/UDP connection (`singleflight` coalesced), and automatically reaps idle processes.
-- **When Tsubasa shines**: It cannot beat physical speed-of-light RTT on an already clean link, but on **high-RTT, packet-lossy, drop-window, or evening-congested routes** where plain TCP stalls or times out, Tsubasa's UDP + adaptive FEC/HARQ + `streams` + multi-path ECMP (`paths`) keeps throughput and connections alive.
+- **Direct zero-hop path** (`manual` / `all` without `public`, TLS, or custom non-`yb_` passwords): Clash talks directly to the `yamabiko` subprocess SOCKS5 port with zero extra hop.
+- **Unified gateway path** (automatically engaged for `on_demand`, `public` Bridge, TLS, or custom passwords): Manager holds the stable `21000–21999` listener for auth, TLS termination, and `singleflight`-coalesced lazy startup while `yamabiko` binds only to an ephemeral loopback port.
+- **When Tsubasa shines**: It cannot beat physical speed-of-light RTT on a clean link, but on **high-RTT, packet-lossy, drop-window, or evening-congested routes** where plain TCP stalls or times out, Tsubasa's UDP + adaptive FEC/HARQ + `streams` + multi-path ECMP (`paths`) keeps throughput and connections alive.
 
 ---
 
 ## Web UI & Clash Verge Rev Showcase
+
+The screenshots below showcase the optional standalone **Standard Dashboard** (`dashboard/`) and live Clash Verge Rev integration:
 
 ### 1. Overview Dashboard
 Real-time node health, application-layer throughput chart, Yamabiko `/status` RTT/loss telemetry, and event stream:
@@ -47,7 +61,7 @@ Import `tsubasa://` share links, Base64 lists, Yamabiko TOML, or QR codes; persi
 ![Engine Management](docs/images/ui-engine.png)
 
 ### 3. Multi-Client Subscription Distribution
-One-click export for **Clash Verge Rev**, **Mihomo**, **OpenClash**, **v2rayNG**, and **sing-box**, supporting both loopback (`127.0.0.1`) and LAN multi-device sharing modes:
+One-click export for **Clash Verge Rev**, **Mihomo**, **OpenClash**, **v2rayNG**, and **sing-box**, supporting `local`, `lan`, and `public` Bridge modes with TLS status indicators:
 
 ![Subscription Distribution - Clash YAML](docs/images/ui-distribution.png)
 
@@ -69,61 +83,77 @@ Every metric displayed is read directly from Yamabiko's local `/status` control 
 
 ## Core Highlights
 
-- **Single Binary, Zero Runtime Deps**: Embedded Vue 3 + Naive UI frontend, pure-Go SQLite (`modernc.org/sqlite`), AES-256-GCM at-rest secret encryption.
-- **Full Node Lifecycle**: Official `tsubasa://` URI, Base64, Yamabiko TOML, and QR image import; automatic `nodes` -> single-node `exits` conversion with explicit compatibility warnings; persistent SOCKS5 (`21000–21999`) & control port (`22000–22999`) allocation.
-- **Three Runtime Modes**: `manual`, `all`, and `on_demand` (stable frontend supporting TCP CONNECT, HTTP CONNECT, and SOCKS5 `UDP ASSOCIATE`, `singleflight` startup coalescing, and idle auto-reap).
-- **Multi-Client Subscription Distribution**: Clash YAML, Mihomo YAML (with `tun.route-exclude-address`), Proxy Provider, idempotent Clash Verge Rev extend script (`verge.js`), v2rayNG Base64 `socks://`, and sing-box v1.14 JSON.
-- **LAN Sharing & Device Auth**: Uses Yamabiko's `[socks-keys]` (`yb_` 256-bit Crockford Base32 + CRC-32) with 2-second hot-reload and independent per-device subscription tokens.
-- **Strict Secret Isolation**: Passwords are never written to TOML, CLI args, exported subscriptions, or logs — injected solely via `TSUBASA_PASSWORD`. Admin (`:18080`) and subscription (`:18081`) auth are strictly isolated.
+- **Pure-Go, Config-First Core**: Zero Node.js dependency to build or run core. `config.yaml` is the single source of truth (`${VAR}` / `${VAR:-default}` expansion) with AST-preserving atomic `0600` write-back that retains comments and placeholders; SQLite holds runtime state and encrypted secrets. Supports headless operation (`api.enabled: false`) and declarative static `exports:`.
+- **Full CLI Toolkit**: Built-in `init`, `export`, `config export`, `status`, `probe`, and `version` subcommands (including one-shot migration from `v0.1` SQLite databases to YAML).
+- **Clash/Mihomo-Style External Controller API**: Stateless `api.secret` Bearer auth (loopback allowed without secret; mandatory secret on non-loopback binds), CORS + Private Network Access support, complete **[OpenAPI 3.0.3 spec](docs/openapi.yaml)**, and optional `/ui/` hosting via `api.external_ui` / `api.external_ui_url`.
+- **Public Bridge & TLS Gateway**: Supports `local`, `lan`, and `public` modes, RFC 1929 custom username/password + `yb_` Crockford Base32 keys + HTTP CONNECT Basic auth, and **TLS 1.2+** (custom cert/key or auto-generated 10-year ECDSA P-256 self-signed cert with SHA-256 fingerprint). `public` mode enforces mandatory credentials and automatically sets anti-loop bypass rules to the remote Bridge host. *Honest note:* per RFC 1928, SOCKS5 `UDP ASSOCIATE` negotiates a separate raw UDP relay socket, so UDP datagrams are not TLS/DTLS-wrapped; see [`docs/architecture.md`](docs/architecture.md).
+- **Multi-Client Subscription Export**: Clash YAML, Mihomo YAML (with `tun.route-exclude-address` and TLS fingerprint), Proxy Provider, idempotent `verge.js` extend script, v2rayNG Base64 `socks://`, and sing-box v1.12+/v1.14 JSON (`type: "http"` + `tls` when TLS is enabled).
+- **Verified Engine & Secret Isolation**: `engine.auto_download: true` downloads and SHA-256 verifies official Yamabiko releases automatically. Node passwords and `api.secret` are encrypted at rest with AES-256-GCM; node passwords are injected strictly via `TSUBASA_PASSWORD`. Controller API and subscription tokens are strictly isolated.
 
 ---
 
 ## Quick Start
 
-### Windows (Zero Setup)
-
-1. Download `tsubasa-manager-windows-amd64.exe` into a dedicated folder (e.g. `D:\tsubasa-manager\`).
-2. Double-click to run — it automatically opens http://127.0.0.1:18080 and initializes `./data`.
-3. Set an admin password (at least 6 characters).
-4. Open **Engine Management** (`引擎管理`) -> click **Check Official Releases** to download & SHA-256 verify `yamabiko.exe` (or place `yamabiko.exe` next to the binary).
-5. Open **Node Management** (`节点管理`) -> import your `tsubasa://...` node link -> click **Start**.
-6. Open **Subscription Distribution** (`订阅分发`) -> copy the **Clash Verge Rev** subscription URL or **Extend Script (JS)** into Clash Verge Rev.
-
-### Linux / macOS / Build From Source
-
-Requires Go `1.26+` and Node.js `22+` (e.g. via `mise` / `nvm`):
+### 1. Config-First Initialization (Local Mode)
 
 ```bash
-# 1. Install frontend dependencies & build embedded static assets
-cd web && npm ci && npm run build && cd ..
+# Generate a commented config.yaml (mode 0600, engine.auto_download: true)
+./tsubasa-manager init -o config.yaml --uri "tsubasa://PASSWORD@203.0.113.1:15300?transport=udp&obfs=tls#Tokyo"
 
-# 2. Build for current platform (or run bash scripts/build-all.sh for all targets)
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager ./cmd/manager
+# Start the core daemon (auto-detects or SHA-256 downloads yamabiko)
+./tsubasa-manager -config config.yaml -data ./data
 
-# 3. Run unit tests with race detector
-go test -race ./...
-
-# 4. Run locally
-./dist/tsubasa-manager -data ./data -no-browser
+# Inspect status, run TCP/UDP probes, or export configs offline
+./tsubasa-manager status -config config.yaml
+./tsubasa-manager probe -config config.yaml all
+./tsubasa-manager export -config config.yaml --format mihomo -o ./mihomo.yaml
 ```
 
-### Docker
+### 2. Public Bridge + TLS SOCKS5/HTTP
+
+```bash
+# Auto-generates api.secret, default user password, and ECDSA P-256 self-signed TLS config
+./tsubasa-manager init -o config.yaml --public --tls --host edge.example.com --user alice
+./tsubasa-manager -config config.yaml -data ./data
+```
+
+### 3. Optional Standard Dashboard (`dashboard/`)
+
+- **Hosted on Core (`/ui/`)**: Set `api.external_ui: ./ui` (and optionally `api.external_ui_url` pointing to the `tsubasa-dashboard.zip` release archive) in `config.yaml`, then open `http://127.0.0.1:18080/ui/`.
+- **Standalone / Multi-Backend**: Run `cd dashboard && npm ci && npm run build` (or deploy to GitHub Pages). Thanks to CORS + Private Network Access, the dashboard connects directly to local and remote backends.
+
+### 4. Build From Source (Pure Go Core)
+
+Only **Go 1.26+** is required for the core binary (no Node.js needed):
+
+```bash
+# Build pure-Go core (or run bash scripts/build-all.sh for cross-platform builds)
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager ./cmd/manager
+
+# Run all unit tests with race detector
+go test -race ./...
+```
+
+To build the optional standalone dashboard as well (requires **Node.js 22+**): `cd dashboard && npm ci && npm run build`.
+
+### 5. Docker
 
 ```bash
 docker compose up -d --build
 ```
 
-Default compose binds `127.0.0.1:18080` (Admin UI) and `127.0.0.1:18081` (Subscription Server) with data persisted in `./data`.
+Persists data under `./data` (optionally mount `./config.yaml:/data/config.yaml` and set `TSUBASA_API_SECRET`). See [`docs/install.md`](docs/install.md) for full details.
 
 ---
 
 ## Documentation
 
+- [`docs/openapi.yaml`](docs/openapi.yaml) — Complete OpenAPI 3.0.3 specification for the Controller API v1 & Subscription server
+- [`docs/api.md`](docs/api.md) — Controller API, Bearer auth, CORS/PNA & subscription endpoints (Chinese)
+- [`docs/install.md`](docs/install.md) — Config-First quickstart, headless mode, CLI, Public Bridge + TLS & Docker guide (Chinese)
+- [`docs/architecture.md`](docs/architecture.md) — 3-layer decoupled architecture, unified gateway & security boundaries (Chinese)
 - [`docs/clash-guide.md`](docs/clash-guide.md) — Step-by-step Clash Verge Rev / Mihomo / OpenClash integration & TUN anti-loop guide (with screenshots)
-- [`docs/install.md`](docs/install.md) — Windows, Linux, Docker installation & LAN sharing guide
 - [`docs/server-setup.md`](docs/server-setup.md) — Companion `tsubasa-tun` exit server setup (including systemd & `exit.toml`)
-- [`docs/api.md`](docs/api.md) — REST, SSE & subscription endpoints
-- [`docs/architecture.md`](docs/architecture.md) — System & security isolation architecture
 - [`docs/research.md`](docs/research.md) — Upstream `v310.29` protocol & client format research notes
 - [`docs/test-report.md`](docs/test-report.md) — Unit tests, E2E integration, and native Windows + Clash Verge Rev verification report
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — Third-party dependencies & license notices

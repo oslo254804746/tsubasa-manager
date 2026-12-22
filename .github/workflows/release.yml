@@ -16,15 +16,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: dashboard/package-lock.json
 
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
 
-      - name: Build all targets
+      - name: Build pure-Go core binaries
         env:
           VERSION: ${{ github.ref_name }}
         run: bash scripts/build-all.sh
+
+      - name: Build dashboard archive
+        run: bash scripts/build-dashboard.sh
+
+      - name: Regenerate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum tsubasa-manager-* tsubasa-dashboard.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:

@@ -1,3 +1,67 @@
+export interface BackendProfile {
+  id: string
+  name: string
+  baseUrl: string
+  secret: string
+}
+
+export interface BackendMeta {
+  status: string
+  version: string
+  api_version: string
+  auth_mode: 'none' | 'secret'
+  exposure_mode: 'local' | 'lan' | 'public'
+  tls_enabled: boolean
+  tls_fingerprint: string
+  engine_ready: boolean
+  engine_version: string
+  config_path: string
+  external_ui_ready: boolean
+  capabilities: string[]
+  os: string
+  arch: string
+}
+
+export interface AuthStatus {
+  auth_mode: 'none' | 'secret'
+  secret_required: boolean
+  initialized: boolean
+  authenticated: boolean
+}
+
+export interface ExportRule {
+  format: string
+  output: string
+  mode?: string
+  user?: string
+  target_group?: string
+  inline?: boolean
+}
+
+export interface ExportedFile {
+  format: string
+  output: string
+  mode: string
+  user?: string
+  bytes: number
+}
+
+export interface ConfigYAMLResponse {
+  path: string
+  yaml: string
+}
+
+export interface ExportPreviewResponse {
+  format: string
+  mode: 'local' | 'lan' | 'public'
+  server_host: string
+  tls_enabled: boolean
+  tls_fingerprint: string
+  sub_url: string
+  content: string
+  snippet: string
+}
+
 export interface RuntimeInfo {
   node_id: number
   state: 'stopped' | 'starting' | 'running' | 'sleeping' | 'error'
@@ -248,6 +312,30 @@ export interface Settings {
   global_sub_token?: string
   active_engine_path: string
   active_engine_version: string
+
+  api_enabled: boolean
+  api_secret?: string
+  api_cors_origins: string[]
+  api_external_ui: string
+  api_external_ui_url: string
+  sub_enabled: boolean
+  sub_base_url: string
+  monitor_enabled: boolean
+  engine_path: string
+  engine_auto_download: boolean
+  engine_version: string
+  exposure_mode: 'local' | 'lan' | 'public'
+  tls_enabled: boolean
+  tls_cert_file: string
+  tls_key_file: string
+  tls_self_signed: boolean
+  tls_sni: string
+  exports: ExportRule[]
+}
+
+export interface SettingsUpdatePayload extends Omit<Settings, 'api_secret'> {
+  api_secret?: string
+  clear_api_secret?: boolean
 }
 
 export interface TrafficSample {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -24,7 +25,8 @@ import (
 
 // OnDemandProxy holds a node's stable SOCKS5/HTTP listening port, lazily starts the
 // backend Yamabiko instance on first connection (coalesced via singleflight), supports
-// TCP CONNECT, HTTP CONNECT, and SOCKS5 UDP ASSOCIATE, and enforces LAN access keys.
+// TCP CONNECT, HTTP CONNECT, and SOCKS5 UDP ASSOCIATE, optional TLS wrapping, and
+// local/LAN/public access control with username/password and yb_ device keys.
 type OnDemandProxy struct {
 	nodeID      int64
 	listenAddr  string
@@ -34,8 +36,9 @@ type OnDemandProxy struct {
 	activeConns atomic.Int64
 	lastActive  atomic.Int64
 
-	access atomic.Pointer[compiledAccess]
-	sf     singleflight.Group
+	access    atomic.Pointer[compiledAccess]
+	tlsConfig atomic.Pointer[tls.Config]
+	sf        singleflight.Group
 
 	mu     sync.Mutex
 	ln     net.Listener
@@ -43,21 +46,72 @@ type OnDemandProxy struct {
 	closed bool
 }
 
+type compiledUser struct {
+	userHash [sha256.Size]byte
+	passHash [sha256.Size]byte
+	isKey    bool
+}
+
 type compiledAccess struct {
+	mode  string
+	users []compiledUser
 	keys  [][sha256.Size]byte
 	allow []netip.Prefix
 	noKey []netip.Prefix
 }
 
+func normalizeSocksKey(raw string) (string, bool) {
+	if err := engine.ValidateSocksKey(raw); err != nil {
+		return "", false
+	}
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.Map(func(r rune) rune {
+		switch r {
+		case 'o':
+			return '0'
+		case 'i', 'l':
+			return '1'
+		case '-', ' ':
+			return -1
+		default:
+			return r
+		}
+	}, norm)
+	return norm, true
+}
+
 func compileAccess(acc engine.AccessConfig) *compiledAccess {
 	ca := &compiledAccess{
+		mode:  strings.ToLower(strings.TrimSpace(acc.Mode)),
 		allow: append([]netip.Prefix{}, acc.Allow...),
 		noKey: append([]netip.Prefix{}, acc.NoKey...),
 	}
+	for _, u := range acc.Users {
+		username := strings.TrimSpace(u.Username)
+		if username == "" || u.Password == "" {
+			continue
+		}
+		cu := compiledUser{
+			userHash: sha256.Sum256([]byte(username)),
+		}
+		if norm, ok := normalizeSocksKey(u.Password); ok {
+			cu.passHash = sha256.Sum256([]byte(norm))
+			cu.isKey = true
+		} else {
+			cu.passHash = sha256.Sum256([]byte(u.Password))
+		}
+		ca.users = append(ca.users, cu)
+	}
 	for _, k := range acc.Keys {
-		ca.keys = append(ca.keys, sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(k)))))
+		if norm, ok := normalizeSocksKey(k); ok {
+			ca.keys = append(ca.keys, sha256.Sum256([]byte(norm)))
+		}
 	}
 	return ca
+}
+
+func (ca *compiledAccess) hasAuth() bool {
+	return len(ca.users) > 0 || len(ca.keys) > 0
 }
 
 func (ca *compiledAccess) checkClient(peer netip.Addr) (allowed, needKey bool) {
@@ -65,58 +119,91 @@ func (ca *compiledAccess) checkClient(peer netip.Addr) (allowed, needKey bool) {
 	if peer.IsLoopback() {
 		return true, false
 	}
-	inAllowed := peer.IsPrivate() || peer.IsLinkLocalUnicast()
-	if !inAllowed {
-		for _, p := range ca.allow {
+	switch ca.mode {
+	case "local":
+		return false, false
+	case "public":
+		// Never operate as an open public proxy without configured credentials.
+		if !ca.hasAuth() {
+			return false, false
+		}
+		if len(ca.allow) > 0 {
+			inAllowed := false
+			for _, p := range ca.allow {
+				if p.Contains(peer) {
+					inAllowed = true
+					break
+				}
+			}
+			if !inAllowed {
+				return false, false
+			}
+		}
+		for _, p := range ca.noKey {
 			if p.Contains(peer) {
-				inAllowed = true
-				break
+				return true, false
+			}
+		}
+		return true, true
+	default: // "lan" or legacy ""
+		inAllowed := peer.IsPrivate() || peer.IsLinkLocalUnicast()
+		if !inAllowed {
+			for _, p := range ca.allow {
+				if p.Contains(peer) {
+					inAllowed = true
+					break
+				}
+			}
+		}
+		if !inAllowed {
+			return false, false
+		}
+		if !ca.hasAuth() {
+			// Without auth credentials, only private/link-local are admitted.
+			return peer.IsPrivate() || peer.IsLinkLocalUnicast(), false
+		}
+		for _, p := range ca.noKey {
+			if p.Contains(peer) {
+				return true, false
+			}
+		}
+		return true, true
+	}
+}
+
+func (ca *compiledAccess) verifyCredentials(username, password string) bool {
+	if !ca.hasAuth() {
+		return true
+	}
+	userSum := sha256.Sum256([]byte(username))
+	rawPassSum := sha256.Sum256([]byte(password))
+	normPass, normOK := normalizeSocksKey(password)
+	var normPassSum [sha256.Size]byte
+	if normOK {
+		normPassSum = sha256.Sum256([]byte(normPass))
+	}
+
+	matched := false
+	for _, u := range ca.users {
+		uOK := subtle.ConstantTimeCompare(userSum[:], u.userHash[:]) == 1
+		var pOK bool
+		if u.isKey {
+			pOK = normOK && subtle.ConstantTimeCompare(normPassSum[:], u.passHash[:]) == 1
+		} else {
+			pOK = subtle.ConstantTimeCompare(rawPassSum[:], u.passHash[:]) == 1
+		}
+		if uOK && pOK {
+			matched = true
+		}
+	}
+	if normOK {
+		for _, want := range ca.keys {
+			if subtle.ConstantTimeCompare(normPassSum[:], want[:]) == 1 {
+				matched = true
 			}
 		}
 	}
-	if !inAllowed {
-		return false, false
-	}
-	if len(ca.keys) == 0 {
-		// Without keys, only private/link-local are admitted.
-		return peer.IsPrivate() || peer.IsLinkLocalUnicast(), false
-	}
-	for _, p := range ca.noKey {
-		if p.Contains(peer) {
-			return true, false
-		}
-	}
-	return true, true
-}
-
-func (ca *compiledAccess) verifyKey(password string) bool {
-	if len(ca.keys) == 0 {
-		return true
-	}
-	norm := strings.ToLower(strings.TrimSpace(password))
-	norm = strings.ReplaceAll(norm, "-", "")
-	norm = strings.ReplaceAll(norm, " ", "")
-	if err := engine.ValidateSocksKey(norm); err != nil {
-		return false
-	}
-	// Strip look-alikes identically to ValidateSocksKey
-	norm = strings.Map(func(r rune) rune {
-		switch r {
-		case 'o':
-			return '0'
-		case 'i', 'l':
-			return '1'
-		default:
-			return r
-		}
-	}, norm)
-	sum := sha256.Sum256([]byte(norm))
-	for _, want := range ca.keys {
-		if subtle.ConstantTimeCompare(sum[:], want[:]) == 1 {
-			return true
-		}
-	}
-	return false
+	return matched
 }
 
 // NewOnDemandProxy creates a frontend listener proxy (call Start to bind).
@@ -132,9 +219,19 @@ func NewOnDemandProxy(nodeID int64, listenAddr string, access engine.AccessConfi
 	return p
 }
 
-// SetAccess atomically updates LAN access rules and device keys.
+// SetAccess atomically updates access mode, CIDRs, user credentials, and device keys.
 func (p *OnDemandProxy) SetAccess(acc engine.AccessConfig) {
 	p.access.Store(compileAccess(acc))
+}
+
+// SetTLSConfig atomically sets or clears the TLS configuration used for new incoming connections.
+func (p *OnDemandProxy) SetTLSConfig(cfg *tls.Config) {
+	p.tlsConfig.Store(cfg)
+}
+
+// TLSActive reports whether TLS wrapping is currently enabled on the gateway listener.
+func (p *OnDemandProxy) TLSActive() bool {
+	return p.tlsConfig.Load() != nil
 }
 
 // ActiveConns returns the current number of active client connections/associations.
@@ -225,7 +322,7 @@ func (p *OnDemandProxy) touch() {
 }
 
 func (p *OnDemandProxy) handleConn(ctx context.Context, c net.Conn) {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	p.activeConns.Add(1)
 	p.touch()
 	defer func() {
@@ -244,6 +341,20 @@ func (p *OnDemandProxy) handleConn(ctx context.Context, c net.Conn) {
 			p.logf("warn", fmt.Sprintf("按需代理拒绝未授权来源 %s", peerAddr))
 		}
 		return
+	}
+
+	if tlsCfg := p.tlsConfig.Load(); tlsCfg != nil {
+		tlsConn := tls.Server(c, tlsCfg)
+		hsCtx, hsCancel := context.WithTimeout(ctx, 10*time.Second)
+		err := tlsConn.HandshakeContext(hsCtx)
+		hsCancel()
+		if err != nil {
+			if p.logf != nil {
+				p.logf("warn", fmt.Sprintf("TLS 握手失败 (%s): %v", peerAddr, err))
+			}
+			return
+		}
+		c = tlsConn
 	}
 
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
@@ -307,7 +418,7 @@ func (p *OnDemandProxy) handleSOCKS5(ctx context.Context, c net.Conn, br *bufio.
 			}
 			return string(buf), nil
 		}
-		_, err = readField()
+		user, err := readField()
 		if err != nil {
 			return
 		}
@@ -315,7 +426,7 @@ func (p *OnDemandProxy) handleSOCKS5(ctx context.Context, c net.Conn, br *bufio.
 		if err != nil {
 			return
 		}
-		if needKey && !ca.verifyKey(pass) {
+		if needKey && !ca.verifyCredentials(user, pass) {
 			time.Sleep(500 * time.Millisecond)
 			_, _ = c.Write([]byte{0x01, 0x01})
 			return
@@ -504,8 +615,8 @@ func (p *OnDemandProxy) handleHTTPConnect(ctx context.Context, client net.Conn, 
 		if strings.HasPrefix(strings.ToLower(authHeader), "basic ") {
 			dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(authHeader[6:]))
 			if err == nil {
-				_, pass, hasColon := strings.Cut(string(dec), ":")
-				if hasColon && ca.verifyKey(pass) {
+				user, pass, hasColon := strings.Cut(string(dec), ":")
+				if hasColon && ca.verifyCredentials(user, pass) {
 					ok = true
 				}
 			}
@@ -694,6 +805,9 @@ func parsePeerIP(addr net.Addr) (netip.Addr, bool) {
 }
 
 func spliceBidirectional(client net.Conn, clientBR *bufio.Reader, backend net.Conn, touch func()) {
+	type closeWriter interface {
+		CloseWrite() error
+	}
 	done := make(chan struct{}, 2)
 	go func() {
 		buf := make([]byte, 32<<10)
@@ -709,8 +823,8 @@ func spliceBidirectional(client net.Conn, clientBR *bufio.Reader, backend net.Co
 				break
 			}
 		}
-		if tc, ok := backend.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := backend.(closeWriter); ok {
+			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
@@ -728,8 +842,8 @@ func spliceBidirectional(client net.Conn, clientBR *bufio.Reader, backend net.Co
 				break
 			}
 		}
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := client.(closeWriter); ok {
+			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()

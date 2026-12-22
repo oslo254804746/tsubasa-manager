@@ -17,24 +17,32 @@ import (
 
 // Options controls exported client configuration generation.
 type Options struct {
-	ServerHost   string // "127.0.0.1" (local) or LAN IP/hostname
-	AuthUser     string // Device name for LAN SOCKS5 auth (empty if no auth)
-	AuthPassword string // Device yb_ key for LAN SOCKS5 auth (NEVER Tsubasa server password!)
-	ProviderURL  string // Full HTTP URL to /sub/provider?token=...
-	TargetGroup  string // For Clash Verge JS extend script
-	ProviderName string // Defaults to "tsubasa"
-	InlineMode   bool   // For verge.js: inline payload vs HTTP provider
-	MixedPort    int    // Defaults to 7890
+	ServerHost     string // "127.0.0.1", LAN IP, or public IP/domain
+	AuthUser       string // SOCKS5 username (device/user name)
+	AuthPassword   string // SOCKS5 password or yb_ key (NEVER Tsubasa server password!)
+	ProviderURL    string // Full HTTP(S) URL to /sub/provider?token=...
+	TargetGroup    string // For Clash Verge JS extend script
+	ProviderName   string // Defaults to "tsubasa" / "Tsubasa-Local"
+	InlineMode     bool   // For verge.js: inline payload vs HTTP provider
+	MixedPort      int    // Defaults to 7890
+	ExposureMode   string // "local" | "lan" | "public"
+	TLSEnabled     bool   // Wrap client->bridge connection with TLS
+	SkipCertVerify bool   // Set skip-cert-verify / tls.insecure when using self-signed cert
+	TLSServerName  string // Optional TLS SNI / server_name
+	TLSFingerprint string // Optional SHA-256 certificate fingerprint
 }
 
 type clashProxy struct {
-	Name     string `yaml:"name"`
-	Type     string `yaml:"type"`
-	Server   string `yaml:"server"`
-	Port     int    `yaml:"port"`
-	UDP      bool   `yaml:"udp"`
-	Username string `yaml:"username,omitempty"`
-	Password string `yaml:"password,omitempty"`
+	Name           string `yaml:"name"`
+	Type           string `yaml:"type"`
+	Server         string `yaml:"server"`
+	Port           int    `yaml:"port"`
+	UDP            bool   `yaml:"udp"`
+	Username       string `yaml:"username,omitempty"`
+	Password       string `yaml:"password,omitempty"`
+	TLS            bool   `yaml:"tls,omitempty"`
+	SkipCertVerify bool   `yaml:"skip-cert-verify,omitempty"`
+	Fingerprint    string `yaml:"fingerprint,omitempty"`
 }
 
 type clashGroup struct {
@@ -75,8 +83,19 @@ func activeNodes(nodes []node.Node) []node.Node {
 	return out
 }
 
+func normalizeServerHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		inner := h[1 : len(h)-1]
+		if _, err := netip.ParseAddr(inner); err == nil {
+			return inner
+		}
+	}
+	return h
+}
+
 func buildProxies(nodes []node.Node, opts Options) ([]clashProxy, []string) {
-	host := strings.TrimSpace(opts.ServerHost)
+	host := normalizeServerHost(opts.ServerHost)
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -98,6 +117,13 @@ func buildProxies(nodes []node.Node, opts Options) ([]clashProxy, []string) {
 				p.Username = "device"
 			}
 			p.Password = opts.AuthPassword
+		}
+		if opts.TLSEnabled {
+			p.TLS = true
+			p.SkipCertVerify = opts.SkipCertVerify
+			if fp := strings.TrimSpace(opts.TLSFingerprint); fp != "" {
+				p.Fingerprint = fp
+			}
 		}
 		proxies = append(proxies, p)
 		names = append(names, name)
@@ -122,44 +148,56 @@ func uniqueName(base string, used map[string]int) string {
 	return fmt.Sprintf("%s #%d", base, cnt+1)
 }
 
-func serverBypassInfo(nodes []node.Node) (rules []string, excludeCIDRs []string) {
-	seenRule := make(map[string]bool)
+func bypassTargets(nodes []node.Node, opts Options) (cidrs []string, domains []string) {
 	seenCIDR := make(map[string]bool)
-	addRule := func(r string) {
-		if !seenRule[r] {
-			seenRule[r] = true
-			rules = append(rules, r)
-		}
-	}
-	addCIDR := func(c string) {
-		if !seenCIDR[c] {
-			seenCIDR[c] = true
-			excludeCIDRs = append(excludeCIDRs, c)
-		}
-	}
-	for _, n := range activeNodes(nodes) {
-		h := strings.TrimSpace(n.ServerHost)
+	seenDomain := make(map[string]bool)
+	addHost := func(raw string) {
+		h := normalizeServerHost(raw)
 		if h == "" {
-			continue
+			return
 		}
 		if ip, err := netip.ParseAddr(h); err == nil {
 			ip = ip.Unmap()
-			if ip.Is4() {
-				c := ip.String() + "/32"
-				addRule("IP-CIDR," + c + ",DIRECT,no-resolve")
-				addCIDR(c)
-			} else {
-				c := ip.String() + "/128"
-				addRule("IP-CIDR6," + c + ",DIRECT,no-resolve")
-				addCIDR(c)
+			c := ip.String() + "/32"
+			if ip.Is6() {
+				c = ip.String() + "/128"
 			}
-		} else {
-			addRule("DOMAIN," + h + ",DIRECT")
+			if !seenCIDR[c] {
+				seenCIDR[c] = true
+				cidrs = append(cidrs, c)
+			}
+		} else if !seenDomain[h] {
+			seenDomain[h] = true
+			domains = append(domains, h)
 		}
 	}
+
+	if strings.EqualFold(strings.TrimSpace(opts.ExposureMode), "public") {
+		addHost(opts.ServerHost)
+	} else {
+		for _, n := range activeNodes(nodes) {
+			addHost(n.ServerHost)
+		}
+	}
+	slices.Sort(cidrs)
+	slices.Sort(domains)
+	return cidrs, domains
+}
+
+func bypassInfo(nodes []node.Node, opts Options) (rules []string, excludeCIDRs []string) {
+	cidrs, domains := bypassTargets(nodes, opts)
+	for _, c := range cidrs {
+		if strings.Contains(c, ":") {
+			rules = append(rules, "IP-CIDR6,"+c+",DIRECT,no-resolve")
+		} else {
+			rules = append(rules, "IP-CIDR,"+c+",DIRECT,no-resolve")
+		}
+	}
+	for _, d := range domains {
+		rules = append(rules, "DOMAIN,"+d+",DIRECT")
+	}
 	slices.Sort(rules)
-	slices.Sort(excludeCIDRs)
-	return rules, excludeCIDRs
+	return rules, cidrs
 }
 
 func buildFullClashConfig(nodes []node.Node, opts Options, includeTUNExclude bool) clashConfig {
@@ -228,7 +266,7 @@ func buildFullClashConfig(nodes []node.Node, opts Options, includeTUNExclude boo
 		})
 	}
 
-	bypassRules, excludeCIDRs := serverBypassInfo(nodes)
+	bypassRules, excludeCIDRs := bypassInfo(nodes, opts)
 	rules := append([]string{}, bypassRules...)
 	// Explicit private CIDRs without GEOIP dependency so standalone `mihomo -t` passes cleanly.
 	rules = append(rules,
@@ -302,7 +340,7 @@ func ExportProviderSnippet(nodes []node.Node, opts Options) string {
 	if pname == "" {
 		pname = "tsubasa"
 	}
-	bypassRules, excludeCIDRs := serverBypassInfo(nodes)
+	bypassRules, excludeCIDRs := bypassInfo(nodes, opts)
 	var b strings.Builder
 	b.WriteString("proxy-providers:\n")
 	fmt.Fprintf(&b, "  %s:\n", pname)
@@ -338,7 +376,7 @@ func ExportProviderSnippet(nodes []node.Node, opts Options) string {
 // Repeated executions never duplicate providers, group references, DIRECT rules, or TUN exclusions.
 func ExportVergeJS(nodes []node.Node, opts Options) string {
 	proxies, _ := buildProxies(nodes, opts)
-	bypassRules, excludeCIDRs := serverBypassInfo(nodes)
+	bypassRules, excludeCIDRs := bypassInfo(nodes, opts)
 	providerName := strings.TrimSpace(opts.ProviderName)
 	if providerName == "" {
 		providerName = "Tsubasa-Local"
@@ -358,6 +396,15 @@ func ExportVergeJS(nodes []node.Node, opts Options) string {
 		if p.Password != "" {
 			m["username"] = p.Username
 			m["password"] = p.Password
+		}
+		if p.TLS {
+			m["tls"] = true
+			if p.SkipCertVerify {
+				m["skip-cert-verify"] = true
+			}
+			if p.Fingerprint != "" {
+				m["fingerprint"] = p.Fingerprint
+			}
 		}
 		payloadList = append(payloadList, m)
 	}
@@ -443,7 +490,7 @@ function main(config) {
 //   - with auth: socks://<base64url(user:pass)>@host:port#<escaped_name>
 //   - without auth: socks://host:port#<escaped_name>
 func ExportV2Ray(nodes []node.Node, opts Options) string {
-	host := strings.TrimSpace(opts.ServerHost)
+	host := normalizeServerHost(opts.ServerHost)
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -471,7 +518,7 @@ func ExportV2Ray(nodes []node.Node, opts Options) string {
 
 // ExportSingBox renders a modern sing-box v1.12+/v1.14 JSON configuration.
 func ExportSingBox(nodes []node.Node, opts Options) (string, error) {
-	host := strings.TrimSpace(opts.ServerHost)
+	host := normalizeServerHost(opts.ServerHost)
 	if host == "" {
 		host = "127.0.0.1"
 	}
@@ -482,18 +529,36 @@ func ExportSingBox(nodes []node.Node, opts Options) (string, error) {
 	usedNames := make(map[string]int)
 	var tags []string
 	var nodeOutbounds []map[string]any
-	var bypassIPs, bypassDomains []string
-	seenIP, seenDomain := map[string]bool{}, map[string]bool{}
 
 	for _, n := range activeNodes(nodes) {
 		tag := uniqueName(n.Name, usedNames)
 		tags = append(tags, tag)
-		ob := map[string]any{
-			"type":        "socks",
-			"tag":         tag,
-			"server":      host,
-			"server_port": n.SocksPort,
-			"version":     "5",
+		var ob map[string]any
+		if opts.TLSEnabled {
+			tlsCfg := map[string]any{
+				"enabled": true,
+			}
+			if opts.SkipCertVerify {
+				tlsCfg["insecure"] = true
+			}
+			if sni := strings.TrimSpace(opts.TLSServerName); sni != "" {
+				tlsCfg["server_name"] = sni
+			}
+			ob = map[string]any{
+				"type":        "http",
+				"tag":         tag,
+				"server":      host,
+				"server_port": n.SocksPort,
+				"tls":         tlsCfg,
+			}
+		} else {
+			ob = map[string]any{
+				"type":        "socks",
+				"tag":         tag,
+				"server":      host,
+				"server_port": n.SocksPort,
+				"version":     "5",
+			}
 		}
 		if opts.AuthPassword != "" {
 			user := opts.AuthUser
@@ -504,25 +569,8 @@ func ExportSingBox(nodes []node.Node, opts Options) (string, error) {
 			ob["password"] = opts.AuthPassword
 		}
 		nodeOutbounds = append(nodeOutbounds, ob)
-
-		h := strings.TrimSpace(n.ServerHost)
-		if h != "" {
-			if ip, err := netip.ParseAddr(h); err == nil {
-				ip = ip.Unmap()
-				c := ip.String() + "/32"
-				if ip.Is6() {
-					c = ip.String() + "/128"
-				}
-				if !seenIP[c] {
-					seenIP[c] = true
-					bypassIPs = append(bypassIPs, c)
-				}
-			} else if !seenDomain[h] {
-				seenDomain[h] = true
-				bypassDomains = append(bypassDomains, h)
-			}
-		}
 	}
+	bypassIPs, bypassDomains := bypassTargets(nodes, opts)
 
 	selectorTags := append([]string{}, tags...)
 	if len(tags) > 0 {
