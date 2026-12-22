@@ -2,7 +2,7 @@
 
 测试日期：2026-12-22  
 测试环境：Linux x86_64 (`go 1.26.0` / `node v22.23.5`) 与原生 Windows AMD64 (`go 1.26.0` / `node v22.22.2`)  
-外部验证引擎：官方 `yamabiko 310.29`（经 `SHA256SUMS-310.29` 校验）、`tsubasa v310.29`（回环出口 `testexit` + 真实公网新加坡 VPS `tsubasa-tun 310.29`）、`mihomo v1.19.35`、Clash Verge Rev、`sing-box v1.14.10`
+外部验证引擎：官方 `yamabiko 310.29`（经 `SHA256SUMS-310.29` 校验）、`tsubasa v310.29`（回环出口 `testexit` + 真实公网海外 VPS `tsubasa-tun 310.29`）、`mihomo v1.19.35`、Clash Verge Rev、`sing-box v1.14.10`
 
 ---
 
@@ -49,7 +49,7 @@
 
 ## 3. 原生 Windows 实机冒烟与真实跨境公网联调（Clash Verge Rev）
 
-在原生 Windows AMD64 桌面主机上编译并运行 `tsubasa-manager.exe`，对接部署在真实公网新加坡轻量 VPS（Ubuntu 26.04.1 LTS x86_64）的官方 `tsubasa-tun 310.29`（UDP `15300`，`gateway=true`、`streams=true`、`fec=true`、`obfs=true`、`multi=true`），完成完整闭环验收：
+在原生 Windows AMD64 桌面主机上编译并运行 `tsubasa-manager.exe`，对接部署在真实公网海外 Linux VPS（Ubuntu 26.04.1 LTS x86_64）的官方 `tsubasa-tun 310.29`（UDP `15300`，`gateway=true`、`streams=true`、`fec=true`、`obfs=true`、`multi=true`），完成完整闭环验收：
 
 ### 发现并当场修复的 2 个实机问题
 1. **Windows 嵌入式 SPA 静态资源路径分隔符 Bug（`internal/api/server.go`）**：原代码使用 `filepath.Clean(req.URL.Path)` 检查 `embed.FS` 文件存在性，在 Windows 下会将 `/` 转为反斜杠 `\`，导致 `/assets/*.js` 与 `/assets/*.css` 全部匹配失败并误回退返回 `index.html`（触发浏览器严格 MIME 校验白屏）。改为跨平台的 `path.Clean("/" + req.URL.Path)` 后彻底修复。
@@ -57,10 +57,10 @@
 
 ### 实机功能与跨境链路测试结果
 - **桌面浏览器全页面验收（Chrome）**：完成首次初始化 `/setup`、登录态 SQLite 持久化、「引擎管理」一键 SHA-256 校验下载并激活 `yamabiko 310.29`（`windows/amd64`, `fec gfni`）、「节点管理」导入与启停、「网络监控」实时遥测曲线、「订阅分发」5 客户端导出与预览，全部页面零 Console / Network 报错。
-- **真实 Clash Verge Rev 端到端链路验证**（Windows 物理网卡直连新加坡 VPS，对照组直连 SSH TCP 22 因跨境链路劣化超时失败）：
+- **真实 Clash Verge Rev 端到端链路验证**（Windows 物理网卡直连公网测试 VPS，对照组直连 SSH TCP 22 因跨境链路劣化超时失败）：
   - **Clash Verge Rev 接入**：导入 Manager 导出的订阅后，节点以 `Socks5 / UDP` 形式正常显示，URLTest 实测延迟 `321 ms`（与同机 `VLESS + Reality` 的 `328 ms` 处于同一物理 RTT 水平）。
   - **经 Clash 代理端口（`127.0.0.1:7897`）实测**：
-    - 出口 IP 与 Cloudflare Trace：确认落地新加坡 VPS（`loc=SG`、`colo=SIN`、`tls=TLSv1.3`）。
+    - 出口 IP 与 Cloudflare Trace：确认真实落地远端测试 VPS（`tls=TLSv1.3`）。
     - HTTP 204 连续 3 次探测：全部返回 `204`（`648 ms` / `653 ms` / `651 ms`，稳定约 2 个 RTT）。
     - **10 MB 下载实测**（`speed.cloudflare.com/__down?bytes=10000000`）：`10,000,000 B` 耗时 `4.19 s`，平均 **`2.39 MB/s`（约 `19.08 Mbps`）**。
     - **流量闭环核对**：测速前后本机 `yamabiko` 控制口 `/status` 的 `bytes_down` 精准增长 `+10.37 MB`，确认 Clash 流量 100% 经由本地 SOCKS5 桥接端口与 Tsubasa 隧道转发。
