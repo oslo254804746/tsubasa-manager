@@ -102,6 +102,7 @@ type NodeEntry struct {
 	MTU          *int     `yaml:"mtu,omitempty" json:"mtu,omitempty"`
 	TunMTU       *int     `yaml:"tun_mtu,omitempty" json:"tun_mtu,omitempty"`
 	TunAddr      string   `yaml:"tun_addr,omitempty" json:"tun_addr,omitempty"`
+	TCPInsecure  *bool    `yaml:"tcp_insecure,omitempty" json:"tcp_insecure,omitempty"`
 	FECEnabled   *bool    `yaml:"fec_enabled,omitempty" json:"fec_enabled,omitempty"`
 	FECGen       *int     `yaml:"fec_gen,omitempty" json:"fec_gen,omitempty"`
 	FECMin       *int     `yaml:"fec_min,omitempty" json:"fec_min,omitempty"`
@@ -262,6 +263,9 @@ func (c FileConfig) ToSettings(prev config.Settings) config.Settings {
 		s.WebListen = strings.TrimSpace(c.API.Listen)
 	}
 	s.APISecret = strings.TrimSpace(c.API.Secret)
+	if s.APISecret == "" {
+		s.APISecret = config.APISecretFromEnv()
+	}
 	if c.API.CORSOrigins != nil {
 		s.APICORSOrigins = append([]string{}, c.API.CORSOrigins...)
 	}
@@ -343,6 +347,9 @@ func applyNodeEntryOverrides(n *node.Node, e NodeEntry, allowName bool) {
 	}
 	if strings.TrimSpace(e.TunAddr) != "" {
 		n.TunAddr = strings.TrimSpace(e.TunAddr)
+	}
+	if e.TCPInsecure != nil {
+		n.TCPInsecure = *e.TCPInsecure
 	}
 	if e.FECEnabled != nil {
 		n.FECEnabled = *e.FECEnabled

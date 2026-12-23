@@ -6,10 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"regexp"
 	"strings"
 
+	"github.com/oslo254804746/tsubasa-manager/internal/config"
 	"github.com/oslo254804746/tsubasa-manager/internal/storage"
 )
 
@@ -35,10 +35,7 @@ func New(db *storage.DB) *Manager {
 // InitFromEnv initializes api.secret once from TSUBASA_API_SECRET (falling back to legacy
 // TSUBASA_MANAGER_PASSWORD) if no api.secret is currently configured.
 func (m *Manager) InitFromEnv() error {
-	secret := strings.TrimSpace(os.Getenv("TSUBASA_API_SECRET"))
-	if secret == "" {
-		secret = strings.TrimSpace(os.Getenv("TSUBASA_MANAGER_PASSWORD"))
-	}
+	secret := config.APISecretFromEnv()
 	if secret == "" {
 		return nil
 	}

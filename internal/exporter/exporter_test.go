@@ -68,7 +68,10 @@ func TestExportersNeverLeakPasswordAndValidSchemas(t *testing.T) {
 	}
 
 	// v2rayNG Base64 round-trip
-	v2 := ExportV2Ray(nodes, opts)
+	v2, err := ExportV2Ray(nodes, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	dec, err := base64.StdEncoding.DecodeString(v2)
 	if err != nil {
 		t.Fatalf("v2ray invalid base64: %v", err)
@@ -261,7 +264,10 @@ func TestPublicModeBypassAndCredentials(t *testing.T) {
 			}
 
 			// v2rayNG
-			v2 := ExportV2Ray(nodes, opts)
+			v2, err := ExportV2Ray(nodes, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
 			dec, err := base64.StdEncoding.DecodeString(v2)
 			if err != nil {
 				t.Fatalf("v2ray invalid base64: %v", err)
@@ -387,14 +393,10 @@ func TestPublicModeWithTLS(t *testing.T) {
 		}
 	}
 
-	// v2rayNG (no secret leak in TLS mode)
-	v2 := ExportV2Ray(nodes, opts)
-	dec, err := base64.StdEncoding.DecodeString(v2)
-	if err != nil {
-		t.Fatalf("v2ray invalid base64: %v", err)
+	// socks:// cannot convey the mandatory TLS handshake.
+	if out, err := ExportV2Ray(nodes, opts); err == nil || !strings.Contains(err.Error(), "TLS") || out != "" {
+		t.Fatalf("expected TLS export to fail without producing links, got %q, %v", out, err)
 	}
-	assertNoSecretLeak(t, "v2ray", string(dec))
-	assertNoBackendIPs(t, "v2ray", string(dec))
 
 	// sing-box with TLS + insecure + server_name
 	sb, err := ExportSingBox(nodes, opts)

@@ -603,3 +603,111 @@ func buildTestTarGz(t *testing.T, files map[string]string) []byte {
 	}
 	return buf.Bytes()
 }
+
+func TestLoopbackCORSRequiresTrustedOriginWithoutSecret(t *testing.T) {
+	env := newTestEnv(t, true)
+	origin := "https://dashboard.example.com"
+	headers := map[string]string{"Origin": origin, "Access-Control-Request-Private-Network": "true"}
+	for _, method := range []string{http.MethodOptions, http.MethodGet, http.MethodPost} {
+		r := doReq(env.handler, method, "/api/v1/settings/rotate-sub-token", "", headers, nil)
+		if r.Code != http.StatusForbidden || r.Header().Get("Access-Control-Allow-Origin") != "" || r.Header().Get("Access-Control-Allow-Private-Network") != "" {
+			t.Fatalf("untrusted origin for %s: %d %v", method, r.Code, r.Header())
+		}
+	}
+	if _, err := os.Stat(env.store.Path()); !os.IsNotExist(err) {
+		t.Fatal("cross-origin POST reached mutation handler")
+	}
+	// httptest.NewRequest uses example.com as Host.
+	local := doReq(env.handler, http.MethodPut, "/api/v1/settings", "", map[string]string{"Origin": "http://example.com"}, map[string]int{"idle_timeout_sec": 450})
+	if local.Code != http.StatusOK {
+		t.Fatalf("same-origin UI: %s", local.Body)
+	}
+	cfg, err := env.db.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.APICORSOrigins = []string{"*", origin}
+	if err := env.db.SaveSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	r := doReq(env.handler, http.MethodGet, "/api/v1/nodes", "", headers, nil)
+	if r.Code != http.StatusOK || r.Header().Get("Access-Control-Allow-Origin") != origin {
+		t.Fatalf("trusted dashboard: %d %v", r.Code, r.Header())
+	}
+}
+
+func TestEmptyOriginListStaysClosedAfterWriteBack(t *testing.T) {
+	env := newTestEnv(t, true)
+	resp := doReq(env.handler, http.MethodPut, "/api/v1/settings", "", nil,
+		map[string]any{"api_secret": "test-only", "api_cors_origins": []string{}})
+	if resp.Code != http.StatusOK {
+		t.Fatal(resp.Body.String())
+	}
+	store, _, err := appconfig.LoadOrDefault(env.store.Path(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyToDB(env.db, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(env.handler, http.MethodOptions, "/api/v1/nodes", "", map[string]string{"Origin": "https://dashboard.example.com"}, nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("empty origin list reverted to wildcard: %d", rec.Code)
+	}
+}
+
+func TestWriteBackStatusAndRetry(t *testing.T) {
+	env := newTestEnv(t, true)
+	// A directory at the config path makes atomic replacement fail even as root.
+	if err := os.Mkdir(env.store.Path(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	update := func(want string) {
+		t.Helper()
+		rec := doReq(env.handler, http.MethodPut, "/api/v1/settings", "", map[string]string{"Origin": "http://example.com"}, map[string]int{"idle_timeout_sec": 610})
+		if rec.Code != http.StatusOK || rec.Header().Get(configPersistedHeader) != want || !strings.Contains(rec.Header().Get("Access-Control-Expose-Headers"), configPersistedHeader) {
+			t.Fatalf("expected persisted=%s, got %d %v", want, rec.Code, rec.Header())
+		}
+		var settings config.Settings
+		if err := json.Unmarshal(rec.Body.Bytes(), &settings); err != nil || settings.IdleTimeoutSec != 610 {
+			t.Fatalf("missing applied settings: %v", err)
+		}
+	}
+	update("false")
+	if err := os.Remove(env.store.Path()); err != nil {
+		t.Fatal(err)
+	}
+	update("true")
+	data, err := os.ReadFile(env.store.Path())
+	if err != nil || !strings.Contains(string(data), "idle_timeout_sec: 610") {
+		t.Fatalf("retry did not save settings: %v", err)
+	}
+}
+
+func TestV2RayTLSExportRejectedAcrossEndpoints(t *testing.T) {
+	env := newTestEnv(t, true)
+	cfg, err := env.db.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.TLSEnabled, cfg.TLSSelfSigned = true, true
+	if err := env.db.SaveSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range []*httptest.ResponseRecorder{
+		doReq(env.handler, http.MethodGet, "/api/v1/export/preview?format=v2ray", "", nil, nil),
+		doReq(env.subH, http.MethodGet, "/sub/v2ray?token="+cfg.GlobalSubToken, "", nil, nil),
+	} {
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "TLS") {
+			t.Fatalf("expected TLS error, got %d %s", rec.Code, rec.Body)
+		}
+	}
+	cfg.Exports = []config.ExportRule{{Format: "v2ray", Output: "unsupported.txt"}, {Format: "mihomo", Output: "mihomo.yaml"}}
+	files, err := env.srv.RunStaticExports(cfg)
+	if err == nil || !strings.Contains(err.Error(), "TLS") || len(files) != 1 || files[0].Format != "mihomo" {
+		t.Fatalf("unexpected static exports: %v, %v", files, err)
+	}
+	if _, err := os.Stat(filepath.Join(env.dir, "unsupported.txt")); !os.IsNotExist(err) {
+		t.Fatal("wrote unusable TLS links")
+	}
+}

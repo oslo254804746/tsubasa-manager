@@ -14,7 +14,7 @@
 1. **回环免密，非回环强制 Secret**：
    - `api.secret` 为空（`auth_mode: "none"`）时，Controller API **仅放行**来自回环地址（`127.0.0.1` / `::1` / `localhost`）的请求；若将 `api.listen` 绑定到非回环地址（如 `0.0.0.0:18080`）且未设置 `api.secret`，服务会直接拒绝启动并返回校验错误。
    - `api.secret` 非空（`auth_mode: "secret"`）时，所有受保护接口必须携带 `Authorization: Bearer <api.secret>`（使用 SHA-256 + 常量时间比较）。
-   - 可通过环境变量 `TSUBASA_API_SECRET` 初始化 `api.secret`（若数据库尚未设置；兼容回退读取旧环境变量 `TSUBASA_MANAGER_PASSWORD`）。
+   - 加载 YAML 时优先采用非空的 `api.secret`，否则依次读取 `TSUBASA_API_SECRET`、`TSUBASA_MANAGER_PASSWORD`，再校验监听地址。未使用 YAML 的已有实例保留数据库中已设置的密钥。
 2. **双凭据严格隔离**：
    - `api.secret` **不能**用于访问 `/sub/*`；
    - 订阅 Token（`global_sub_token` 或 `device.sub_token`）**不能**用于访问 `/api/v1/*`。
@@ -29,14 +29,20 @@
 
 ### CORS 与 Private Network Access (PNA)
 
-- Controller API 默认允许跨域（`api.cors_origins: ["*"]`），也可配置为精确的 Origin 白名单数组（如 `["https://dashboard.example.com"]`）。
+- 同源面板和无 Origin 的 CLI 继续使用原有鉴权。跨域管理时，默认通配符 `"*"` 仅在已设置 `api.secret` 时生效。若需本机免密跨域，必须在 `api.cors_origins` 中列出可信面板的完整来源（如 `["https://dashboard.example.com"]`）。
 - 当请求 `Origin` 命中白名单或 `"*"` 时，返回：
-  - `Access-Control-Allow-Origin`: 回显请求 `Origin`（无 `Origin` 头时返回 `*`）
+  - `Access-Control-Allow-Origin`: 回显请求 `Origin`
   - `Vary: Origin`
   - `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`
   - `Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Cache-Control`
 - 当浏览器预检请求携带 `Access-Control-Request-Private-Network: true` 时，自动返回 `Access-Control-Allow-Private-Network: true`，允许公网 HTTPS 托管的 Dashboard 直连本机 `127.0.0.1` 或局域网 Controller API。
-- 所有 `OPTIONS` 预检请求在鉴权中间件之前直接返回 `204 No Content`。
+- 允许的 `OPTIONS` 预检在鉴权前返回 `204 No Content`，未允许的跨域请求（含预检）返回 `403`。
+
+### 配置写回结果
+
+触发配置写回的操作通过响应头 `X-Tsubasa-Config-Persisted` 报告 YAML 保存状态。值为 `false` 时，SQLite 中的变更已经生效，响应体仍保留操作结果，但重启后可能被原配置覆盖。请检查配置目录是否可写，修复后再次保存设置即可同步当前状态，无需重复创建节点或用户。
+
+`sub_enabled` 和订阅地址的变更立即生效。若新地址绑定失败，保留原设置并恢复原监听。启动时指定的 `-no-sub` 或 `-sub-listen` 在本次运行期间优先于设置。
 
 ### `external_ui` 与 `external_ui_url` 托管
 
@@ -162,7 +168,7 @@
 - `GET /sub/mihomo?token=...` — Mihomo 完整配置 YAML（含 `tun.route-exclude-address`；启用 TLS 时附带 `tls: true`、`skip-cert-verify`、`fingerprint`）
 - `GET /sub/provider?token=...` — Clash Proxy Provider YAML（仅 `proxies`）
 - `GET /sub/verge.js?token=...&group=&provider=&inline=0|1` — Clash Verge Rev 幂等扩展脚本
-- `GET /sub/v2ray?token=...` — Base64 编码的 v2rayNG `socks://` 节点列表
+- `GET /sub/v2ray?token=...` — Base64 编码的 v2rayNG `socks://` 节点列表。启用网关 TLS 时此格式不可用，返回 `400`
 - `GET /sub/singbox?token=...` — sing-box v1.12+/v1.14 JSON 配置（TLS 关闭时输出 `type: "socks"` `version: "5"`；**TLS 开启时输出 `type: "http"` + `tls`（HTTP CONNECT over TLS）**，因 sing-box 原生 `socks` outbound 不支持 TLS）
 
 通用可选查询参数：

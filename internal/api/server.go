@@ -59,11 +59,13 @@ type Server struct {
 	cfgStore      *appconfig.Store
 	externalUIDir string
 
-	mu        sync.Mutex
-	webSrv    *http.Server
-	subSrv    *http.Server
-	subListen string
-	webListen string
+	settingsMu  sync.Mutex
+	mu          sync.Mutex
+	started     bool
+	webSrv      *http.Server
+	subSrv      *http.Server
+	subListener net.Listener
+	subOverride string
 }
 
 // NewServer wires together all domain services and HTTP servers.
@@ -148,10 +150,16 @@ func (s *Server) externalUIReady() bool {
 	return err == nil && !fi.IsDir()
 }
 
-func (s *Server) persistConfig() {
+// A mutation is already committed in SQLite. Keep its result (including generated
+// credentials) available and report YAML persistence separately to the caller.
+const configPersistedHeader = "X-Tsubasa-Config-Persisted"
+
+func (s *Server) persistConfig(w http.ResponseWriter) {
 	store := s.getConfigStore()
 	if store != nil {
-		if err := store.SyncFromDBAndSave(s.db); err != nil {
+		err := store.SyncFromDBAndSave(s.db)
+		w.Header().Set(configPersistedHeader, strconv.FormatBool(err == nil))
+		if err != nil {
 			s.logs.Append(0, "config", "warn", "写回 config.yaml 失败: "+s.safeErr(err))
 		}
 	}
@@ -177,6 +185,7 @@ func (s *Server) RunStaticExports(cfg config.Settings) ([]ExportedFile, error) {
 		baseDir = filepath.Dir(store.Path())
 	}
 
+	var renderErrors []error
 	out := make([]ExportedFile, 0, len(cfg.Exports))
 	for _, rule := range cfg.Exports {
 		origFmt := strings.ToLower(strings.TrimSpace(rule.Format))
@@ -208,7 +217,8 @@ func (s *Server) RunStaticExports(cfg config.Settings) ([]ExportedFile, error) {
 		}
 		content, _, err := s.renderFormat(renderFmt, nodes, opts)
 		if err != nil {
-			return nil, fmt.Errorf("渲染导出格式 %s 失败: %w", origFmt, err)
+			renderErrors = append(renderErrors, fmt.Errorf("渲染导出格式 %s 失败: %w", origFmt, err))
+			continue
 		}
 		target := strings.TrimSpace(rule.Output)
 		if target == "" {
@@ -231,12 +241,18 @@ func (s *Server) RunStaticExports(cfg config.Settings) ([]ExportedFile, error) {
 			Bytes:  len(content),
 		})
 	}
-	return out, nil
+	return out, errors.Join(renderErrors...)
 }
 
 // Start binds and starts the Controller API and/or Subscription servers according to config and overrides.
 // Pass "off" as webOverride or subOverride to explicitly disable that listener.
 func (s *Server) Start(webOverride, subOverride string) (webAddr, subAddr string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return "", "", errors.New("HTTP 服务已启动")
+	}
+
 	cfg, err := s.db.LoadSettings()
 	if err != nil {
 		return "", "", err
@@ -252,95 +268,107 @@ func (s *Server) Start(webOverride, subOverride string) (webAddr, subAddr string
 		webListen = strings.TrimSpace(webOverride)
 	}
 
-	subEnabled := cfg.SubEnabled
-	subListen := cfg.EffectiveSubListen()
-	if strings.EqualFold(subOverride, "off") {
-		subEnabled = false
-	} else if strings.TrimSpace(subOverride) != "" {
-		subEnabled = true
-		subListen = strings.TrimSpace(subOverride)
-	}
-
-	var (
-		webSrv   *http.Server
-		subSrv   *http.Server
-		boundWeb string
-		boundSub string
-	)
-
+	var webListener net.Listener
 	if apiEnabled {
 		if !config.IsLoopbackListen(webListen) && strings.TrimSpace(cfg.APISecret) == "" {
 			return "", "", fmt.Errorf("拒绝将 Controller API 绑定到非回环地址 %s：必须设置 api.secret", webListen)
 		}
-		wln, lerr := net.Listen("tcp", webListen)
-		if lerr != nil {
-			return "", "", fmt.Errorf("监听 Controller API 端口 %s 失败: %w", webListen, lerr)
+		webListener, err = net.Listen("tcp", webListen)
+		if err != nil {
+			return "", "", fmt.Errorf("监听 Controller API 端口 %s 失败: %w", webListen, err)
 		}
-		webSrv = &http.Server{
+	}
+
+	subOverride = strings.TrimSpace(subOverride)
+	if addr := subscriptionListenAddr(cfg, subOverride); addr != "" {
+		ln, err := listenForSubscriptions(addr)
+		if err != nil {
+			if webListener != nil {
+				_ = webListener.Close()
+			}
+			return "", "", err
+		}
+		s.serveSubscriptions(addr, ln)
+		subAddr = ln.Addr().String()
+	}
+	if webListener != nil {
+		webSrv := &http.Server{
 			Handler:           s.buildAdminRouter(),
 			ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      0, // allow SSE streams
 			IdleTimeout:       60 * time.Second,
 		}
-		boundWeb = wln.Addr().String()
-		go func() { _ = webSrv.Serve(wln) }()
+		s.webSrv = webSrv
+		webAddr = webListener.Addr().String()
+		go func() { _ = webSrv.Serve(webListener) }()
 	}
-
-	if subEnabled {
-		sln, lerr := net.Listen("tcp", subListen)
-		if lerr != nil {
-			if webSrv != nil {
-				_ = webSrv.Close()
-			}
-			return "", "", fmt.Errorf("监听订阅服务端口 %s 失败: %w", subListen, lerr)
-		}
-		subSrv = &http.Server{
-			Handler:           s.buildSubRouter(),
-			ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout:       15 * time.Second,
-			WriteTimeout:      30 * time.Second,
-			IdleTimeout:       60 * time.Second,
-		}
-		boundSub = sln.Addr().String()
-		go func() { _ = subSrv.Serve(sln) }()
-	}
-
-	s.mu.Lock()
-	s.webSrv = webSrv
-	s.subSrv = subSrv
-	s.webListen = boundWeb
-	s.subListen = boundSub
-	s.mu.Unlock()
-	return boundWeb, boundSub, nil
+	s.subOverride = subOverride
+	s.started = true
+	return webAddr, subAddr, nil
 }
 
-// RestartSubListener rebinds the subscription server when LAN/public mode or sub_listen changes.
-func (s *Server) RestartSubListener(listenAddr string) error {
-	sln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("重新绑定订阅端口 %s 失败: %w", listenAddr, err)
+func subscriptionListenAddr(cfg config.Settings, override string) string {
+	if strings.EqualFold(override, "off") {
+		return ""
 	}
-	newSrv := &http.Server{
+	if override != "" {
+		return override
+	}
+	if cfg.SubEnabled {
+		return cfg.EffectiveSubListen()
+	}
+	return ""
+}
+
+func listenForSubscriptions(addr string) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("监听订阅服务端口 %s 失败: %w", addr, err)
+	}
+	return ln, nil
+}
+
+func (s *Server) serveSubscriptions(addr string, ln net.Listener) {
+	srv := &http.Server{
+		Addr:              addr,
 		Handler:           s.buildSubRouter(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	go func() { _ = newSrv.Serve(sln) }()
+	s.subSrv = srv
+	s.subListener = ln
+	go func() { _ = srv.Serve(ln) }()
+}
 
-	s.mu.Lock()
-	old := s.subSrv
-	s.subSrv = newSrv
-	s.subListen = sln.Addr().String()
-	s.mu.Unlock()
-
-	if old != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = old.Shutdown(ctx)
-		cancel()
+func (s *Server) stopSubscriptions() {
+	if s.subSrv == nil {
+		return
 	}
+	_ = s.subListener.Close()
+	srv := s.subSrv
+	s.subSrv = nil
+	s.subListener = nil
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
+	}()
+}
+
+func (s *Server) restoreSubscriptions(addr, boundAddr string) error {
+	if boundAddr == "" {
+		return nil
+	}
+	ln, err := listenForSubscriptions(boundAddr)
+	if err != nil {
+		return fmt.Errorf("恢复原订阅监听失败: %w", err)
+	}
+	s.serveSubscriptions(addr, ln)
 	return nil
 }
 
@@ -349,6 +377,13 @@ func (s *Server) Shutdown(ctx context.Context) {
 	s.mu.Lock()
 	w := s.webSrv
 	sb := s.subSrv
+	if s.subListener != nil {
+		_ = s.subListener.Close()
+	}
+	s.webSrv = nil
+	s.subSrv = nil
+	s.subListener = nil
+	s.started = false
 	s.mu.Unlock()
 	if w != nil {
 		_ = w.Shutdown(ctx)
@@ -526,33 +561,35 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cfg, _ := s.db.LoadSettings()
-		origins := cfg.APICORSOrigins
-		if len(origins) == 0 {
-			origins = []string{"*"}
-		}
-		reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
-		allowedOrigin := ""
-		for _, o := range origins {
-			o = strings.TrimSpace(o)
-			if o == "*" {
-				if reqOrigin != "" {
-					allowedOrigin = reqOrigin
-				} else {
-					allowedOrigin = "*"
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		w.Header().Add("Vary", "Origin")
+		if origin != "" {
+			scheme := "http://"
+			if r.TLS != nil {
+				scheme = "https://"
+			}
+			allowed := strings.EqualFold(origin, scheme+r.Host)
+			if !allowed {
+				cfg, err := s.db.LoadSettings()
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "读取跨域配置失败")
+					return
 				}
-				break
+				for _, entry := range cfg.APICORSOrigins {
+					entry = strings.TrimSpace(entry)
+					if (entry == "*" && cfg.APISecret != "") || (entry != "*" && strings.EqualFold(entry, origin)) {
+						allowed = true
+						break
+					}
+				}
 			}
-			if reqOrigin != "" && strings.EqualFold(o, reqOrigin) {
-				allowedOrigin = reqOrigin
-				break
+			if !allowed {
+				// Simple cross-origin POSTs can reach the handler without preflight.
+				writeError(w, http.StatusForbidden, "跨域访问需配置 api.secret 或明确允许面板来源")
+				return
 			}
-		}
-		if allowedOrigin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
-			if reqOrigin != "" {
-				w.Header().Add("Vary", "Origin")
-			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Expose-Headers", configPersistedHeader)
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Cache-Control")
 			if strings.EqualFold(r.Header.Get("Access-Control-Request-Private-Network"), "true") {
@@ -890,7 +927,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if cfg.StartupMode == config.StartupOnDemand && created.Enabled && created.Via == "" {
 		_ = s.proc.ApplyStartupMode(cfg)
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "node", created.ID, fmt.Sprintf("新增节点 %s (SOCKS:%d)", created.Name, created.SocksPort))
 	writeJSON(w, http.StatusCreated, s.toNodeView(created))
 }
@@ -955,7 +992,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			_ = s.proc.RestartNode(id)
 		}()
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusOK, s.toNodeView(updated))
 }
 
@@ -975,7 +1012,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.safeErr(err))
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "node", id, fmt.Sprintf("删除节点 %s 并回收端口 %d", n.Name, n.SocksPort))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -1010,7 +1047,7 @@ func (s *Server) handleDuplicateNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.safeErr(err))
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusCreated, s.toNodeView(created))
 }
 
@@ -1074,7 +1111,7 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 	if cfg.StartupMode == config.StartupOnDemand {
 		_ = s.proc.ApplyStartupMode(cfg)
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "node", 0, fmt.Sprintf("批量导入完成，成功 %d 个节点", len(created)))
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"nodes":    created,
@@ -1140,7 +1177,7 @@ func (s *Server) handleBatchNodes(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if mutated {
-		s.persistConfig()
+		s.persistConfig(w)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
@@ -1371,7 +1408,7 @@ func (s *Server) handleCreateSub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, s.safeErr(err))
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -1392,7 +1429,7 @@ func (s *Server) handleUpdateSub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.safeErr(err))
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1406,7 +1443,7 @@ func (s *Server) handleDeleteSub(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "订阅不存在")
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -1461,7 +1498,13 @@ func (s *Server) effectiveSubBaseURL(cfg config.Settings, host string) string {
 	if base := strings.TrimRight(strings.TrimSpace(cfg.SubBaseURL), "/"); base != "" {
 		return base
 	}
-	_, subPort, err := net.SplitHostPort(cfg.EffectiveSubListen())
+	addr := cfg.EffectiveSubListen()
+	s.mu.Lock()
+	if s.subListener != nil {
+		addr = s.subListener.Addr().String()
+	}
+	s.mu.Unlock()
+	_, subPort, err := net.SplitHostPort(addr)
 	if err != nil || subPort == "" {
 		subPort = "18081"
 	}
@@ -1525,7 +1568,7 @@ func (s *Server) renderFormat(format string, nodes []node.Node, opts exporter.Op
 		content = exporter.ExportVergeJS(nodes, opts)
 		contentType = "application/javascript; charset=utf-8"
 	case "v2ray":
-		content = exporter.ExportV2Ray(nodes, opts)
+		content, err = exporter.ExportV2Ray(nodes, opts)
 		contentType = "text/plain; charset=utf-8"
 	case "singbox":
 		content, err = exporter.ExportSingBox(nodes, opts)
@@ -1772,7 +1815,7 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = s.proc.SyncSocksAccessToRunning()
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "device", 0, "创建授权用户/设备 "+dev.Name+"（已同步热更新）")
 	writeJSON(w, http.StatusCreated, dev)
 }
@@ -1847,7 +1890,7 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = s.proc.SyncSocksAccessToRunning()
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -1880,7 +1923,7 @@ func (s *Server) handleRotateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.proc.SyncSocksAccessToRunning()
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "device", 0, "轮换设备密钥: "+cur.Name)
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -1922,7 +1965,7 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = s.proc.SyncSocksAccessToRunning()
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "device", 0, "吊销并删除设备: "+dev.Name)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -1972,7 +2015,7 @@ func (s *Server) handleEngineInstall(w http.ResponseWriter, r *http.Request) {
 	if rec.Active {
 		s.proc.SetActiveEngine(rec.Path, rec.Version)
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "engine", 0, fmt.Sprintf("已安装并校验官方 Yamabiko %s", rec.Version))
 	writeJSON(w, http.StatusOK, rec)
 }
@@ -1991,7 +2034,7 @@ func (s *Server) handleEngineActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proc.SetActiveEngine(rec.Path, rec.Version)
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "engine", 0, fmt.Sprintf("已切换引擎版本至 %s", rec.Version))
 	writeJSON(w, http.StatusOK, rec)
 }
@@ -2013,7 +2056,7 @@ func (s *Server) handleEngineImportLocal(w http.ResponseWriter, r *http.Request)
 	if rec.Active {
 		s.proc.SetActiveEngine(rec.Path, rec.Version)
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "engine", 0, fmt.Sprintf("已导入本地 Yamabiko %s", rec.Version))
 	writeJSON(w, http.StatusOK, rec)
 }
@@ -2077,6 +2120,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
 	prev, err := s.db.LoadSettings()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, s.safeErr(err))
@@ -2140,25 +2186,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, s.safeErr(err))
 		return
 	}
-	if err := s.db.SaveSettings(in); err != nil {
+	if status, err := s.saveSettingsWithSubListener(in); err != nil {
 		_, _ = s.proc.SyncTLSConfig(prev)
-		writeError(w, http.StatusInternalServerError, s.safeErr(err))
+		writeError(w, status, s.safeErr(err))
 		return
 	}
 
-	// Apply dynamic changes (subscription listener, exposure/TLS/bind restart, startup mode)
-	s.mu.Lock()
-	hasSubSrv := s.subSrv != nil
-	s.mu.Unlock()
-	if hasSubSrv && in.SubEnabled && prev.EffectiveSubListen() != in.EffectiveSubListen() {
-		if err := s.RestartSubListener(in.EffectiveSubListen()); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	needRestart := prev.ExposureMode != in.ExposureMode ||
+	bindChanged := prev.ExposureMode != in.ExposureMode ||
 		prev.LANEnabled != in.LANEnabled ||
-		prev.LANBindAddr != in.LANBindAddr ||
+		prev.LANBindAddr != in.LANBindAddr
+	needRestart := bindChanged ||
 		prev.TLSEnabled != in.TLSEnabled ||
 		prev.TLSCertFile != in.TLSCertFile ||
 		prev.TLSKeyFile != in.TLSKeyFile ||
@@ -2169,14 +2206,56 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	} else {
 		_ = s.proc.SyncSocksAccessToRunning()
 	}
-	if prev.StartupMode != in.StartupMode {
+	if prev.StartupMode != in.StartupMode || (bindChanged && in.StartupMode == config.StartupOnDemand) {
 		_ = s.proc.ApplyStartupMode(in)
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "settings", 0, "系统设置已更新")
 	resp := in
 	resp.APISecret = ""
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) saveSettingsWithSubListener(cfg config.Settings) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var oldAddr, oldBoundAddr string
+	if s.subSrv != nil {
+		oldAddr = s.subSrv.Addr
+	}
+	addr := subscriptionListenAddr(cfg, s.subOverride)
+	changed := s.started && oldAddr != addr
+	var ln net.Listener
+	if changed && addr != "" {
+		if s.subListener != nil {
+			_, port, _ := net.SplitHostPort(addr)
+			nextPort, _ := net.LookupPort("tcp", port)
+			if current := s.subListener.Addr().(*net.TCPAddr); current.Port == nextPort {
+				// A wildcard address and a specific interface cannot both bind this port.
+				oldBoundAddr = current.String()
+				s.stopSubscriptions()
+			}
+		}
+		var err error
+		ln, err = listenForSubscriptions(addr)
+		if err != nil {
+			return http.StatusBadRequest, errors.Join(err, s.restoreSubscriptions(oldAddr, oldBoundAddr))
+		}
+	}
+	if err := s.db.SaveSettings(cfg); err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		return http.StatusInternalServerError, errors.Join(err, s.restoreSubscriptions(oldAddr, oldBoundAddr))
+	}
+	if changed {
+		s.stopSubscriptions()
+		if ln != nil {
+			s.serveSubscriptions(addr, ln)
+		}
+	}
+	return http.StatusOK, nil
 }
 
 func (s *Server) handleRotateSubToken(w http.ResponseWriter, _ *http.Request) {
@@ -2189,7 +2268,7 @@ func (s *Server) handleRotateSubToken(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, s.safeErr(err))
 		return
 	}
-	s.persistConfig()
+	s.persistConfig(w)
 	_, _ = s.db.AddEvent("info", "settings", 0, "已轮换全局订阅 Token")
 	writeJSON(w, http.StatusOK, map[string]string{"global_sub_token": tok})
 }

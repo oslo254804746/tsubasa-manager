@@ -180,34 +180,29 @@ func runExportCmd(args []string) error {
 		}
 	}
 
-	var db *storage.DB
-	var cleanup func()
-	if _, err := os.Stat(paths.DBFile); err == nil {
-		db, err = storage.Open(paths.DBFile, paths.KeyFile)
-		if err != nil {
-			return fmt.Errorf("打开数据库失败: %w", err)
-		}
-		cleanup = func() { _ = db.Close() }
-	} else {
-		if chosenCfg == "" {
-			return fmt.Errorf("未找到 config.yaml 或数据库文件 %s", paths.DBFile)
-		}
-		tmpDir, err := os.MkdirTemp("", "tsubasa-export-*")
-		if err != nil {
-			return err
-		}
-		tmpPaths := config.ResolvePaths(tmpDir)
-		db, err = storage.Open(tmpPaths.DBFile, tmpPaths.KeyFile)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return fmt.Errorf("创建临时数据库失败: %w", err)
-		}
-		cleanup = func() {
-			_ = db.Close()
-			_ = os.RemoveAll(tmpDir)
+	_, statErr := os.Stat(paths.DBFile)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("读取数据库路径失败: %w", statErr)
+	}
+	if errors.Is(statErr, os.ErrNotExist) && chosenCfg == "" {
+		return fmt.Errorf("未找到 config.yaml 或数据库文件 %s", paths.DBFile)
+	}
+	tmpDir, err := os.MkdirTemp("", "tsubasa-export-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpPaths := config.ResolvePaths(tmpDir)
+	if statErr == nil {
+		if err := storage.CopySnapshot(paths.DBFile, paths.KeyFile, tmpPaths.DBFile, tmpPaths.KeyFile); err != nil {
+			return fmt.Errorf("复制数据库快照失败: %w", err)
 		}
 	}
-	defer cleanup()
+	db, err := storage.Open(tmpPaths.DBFile, tmpPaths.KeyFile)
+	if err != nil {
+		return fmt.Errorf("打开临时数据库失败: %w", err)
+	}
+	defer func() { _ = db.Close() }()
 
 	if chosenCfg != "" {
 		store, existed, err := appconfig.LoadOrDefault(chosenCfg, chosenCfg)
@@ -215,6 +210,9 @@ func runExportCmd(args []string) error {
 			return err
 		}
 		if existed {
+			if err := pruneExportSubscriptionNodes(db, store.Config().Upstreams); err != nil {
+				return fmt.Errorf("筛选导出订阅节点失败: %w", err)
+			}
 			if err := store.ApplyToDB(db, port.NewAllocator(db)); err != nil {
 				return fmt.Errorf("加载配置 %s 失败: %w", chosenCfg, err)
 			}
@@ -260,6 +258,7 @@ func runExportCmd(args []string) error {
 			SNI:         cfg.TLSSNI,
 			PublishHost: cfg.EffectivePublishHost(effMode),
 			CertDir:     paths.Certs,
+			ReadOnly:    true,
 		}); terr == nil {
 			tlsFP = fp
 		}
@@ -301,7 +300,7 @@ func runExportCmd(args []string) error {
 	case "verge-js", "verge":
 		rendered = exporter.ExportVergeJS(nodes, opts)
 	case "v2ray":
-		rendered = exporter.ExportV2Ray(nodes, opts)
+		rendered, err = exporter.ExportV2Ray(nodes, opts)
 	case "singbox":
 		rendered, err = exporter.ExportSingBox(nodes, opts)
 	default:
@@ -319,6 +318,27 @@ func runExportCmd(args []string) error {
 		return err
 	}
 	fmt.Printf("已导出 %s 配置至 %s (%d 字节)\n", origFmt, *outPath, len(rendered))
+	return nil
+}
+
+// pruneExportSubscriptionNodes drops nodes whose feeds are absent from the export YAML.
+// Reconciliation would otherwise leave those nodes in the snapshot with a NULL subscription ID.
+func pruneExportSubscriptionNodes(db *storage.DB, upstreams []appconfig.UpstreamEntry) error {
+	keep := make(map[string]bool, len(upstreams))
+	for _, upstream := range upstreams {
+		keep[strings.TrimSpace(upstream.URL)] = true
+	}
+	subs, err := db.ListSubscriptions()
+	if err != nil {
+		return err
+	}
+	for _, sub := range subs {
+		if !keep[sub.URL] {
+			if err := db.DeleteNodesBySubscription(sub.ID); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -351,7 +371,7 @@ func resolveCLIConnection(configPath, apiFlag, secretFlag string) (apiBase, secr
 		apiBase = "http://127.0.0.1:18080"
 	}
 	if secret == "" {
-		secret = strings.TrimSpace(os.Getenv("TSUBASA_API_SECRET"))
+		secret = config.APISecretFromEnv()
 	}
 	return apiBase, secret, nil
 }

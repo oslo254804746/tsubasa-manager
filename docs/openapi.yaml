@@ -25,14 +25,18 @@ info:
 
     ### CORS & Private Network Access (PNA)
     - The Controller API applies CORS middleware configured by `api.cors_origins` (default `["*"]`).
-    - When `Origin` matches an allowed entry (or `"*"`), the server sets
+    - The wildcard requires a configured API secret. Without one, cross-origin access requires an exact trusted origin.
+    - When `Origin` is allowed, the server sets
       `Access-Control-Allow-Origin` (echoing the request `Origin` when present),
       `Vary: Origin`, `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`,
       and `Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Cache-Control`.
     - When the browser sends `Access-Control-Request-Private-Network: true`, the server responds
       with `Access-Control-Allow-Private-Network: true` so hosted HTTPS dashboards (e.g., GitHub
       Pages) can connect to a local `127.0.0.1` or LAN Controller API.
-    - `OPTIONS` preflight requests return `204 No Content` before authentication checks.
+    - Allowed preflights return `204 No Content`. Disallowed cross-origin requests return `403`.
+    - Mutations that write YAML expose `X-Tsubasa-Config-Persisted` to browser clients.
+      A value of `false` means SQLite was updated but YAML was not saved. Retain the response
+      and save settings again after restoring write access.
 
     ### External UI Hosting
     - When `api.external_ui` (optionally bootstrapped from `api.external_ui_url`) contains
@@ -1408,7 +1412,7 @@ paths:
         - `api_secret` is preserved when omitted or empty; set `clear_api_secret: true` to clear it
           (rejected if `api_enabled: true` and `web_listen` is non-loopback).
         - Switching `exposure_mode` to `"public"` requires at least one enabled user with credentials.
-        - Re-syncs TLS config, restarts the subscription listener if its effective address changes,
+        - Re-syncs TLS config, reconciles subscription enablement and address (CLI flags take precedence),
           restarts running nodes/frontends when exposure/TLS/bind/startup settings change, writes
           back `config.yaml`, and runs static `exports`.
       requestBody:
@@ -1420,6 +1424,11 @@ paths:
       responses:
         '200':
           description: Updated settings (`api_secret` cleared)
+          headers:
+            X-Tsubasa-Config-Persisted:
+              description: False if the active changes could not be written to config.yaml.
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -1575,6 +1584,8 @@ paths:
             text/plain:
               schema:
                 type: string
+        '400':
+          description: The socks:// format cannot represent gateway TLS.
         '401':
           $ref: '#/components/responses/Unauthorized'
 

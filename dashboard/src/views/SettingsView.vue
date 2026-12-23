@@ -135,7 +135,7 @@
               </n-checkbox>
             </div>
           </n-form-item>
-          <n-form-item label="CORS 允许来源 (api_cors_origins，逗号分隔)">
+          <n-form-item label="CORS 允许来源（逗号分隔，* 仅在设置 Secret 后生效）">
             <n-input v-model:value="corsText" placeholder="如 * 或 https://dash.example.com" class="mono" />
           </n-form-item>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -267,7 +267,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
-import { api, copyText } from '@/api/client'
+import { api, configWriteFailed, copyText } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import type { ConfigYAMLResponse, ExportedFile, LANInterface, Settings, SettingsUpdatePayload } from '@/types'
 
@@ -338,7 +338,8 @@ async function save() {
     clearApiSecret.value = false
 
     await store.refreshMeta().catch(() => {})
-    message.success('设置已保存并应用')
+    if (configWriteFailed.value) message.warning('设置已应用，但未写入 config.yaml')
+    else message.success('设置已保存')
   } catch (e: any) {
     message.error(e?.message || '保存失败')
   } finally {

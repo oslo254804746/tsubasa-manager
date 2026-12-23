@@ -455,6 +455,12 @@ func (d *DB) DeleteNode(id int64) error {
 	return nil
 }
 
+// DeleteNodesBySubscription removes the nodes associated with the given subscription.
+func (d *DB) DeleteNodesBySubscription(subscriptionID int64) error {
+	_, err := d.sql.Exec("DELETE FROM nodes WHERE subscription_id = ?", subscriptionID)
+	return err
+}
+
 func (d *DB) UsedPorts() (socks, control map[int]bool, err error) {
 	socks = make(map[int]bool)
 	control = make(map[int]bool)

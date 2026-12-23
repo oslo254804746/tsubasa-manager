@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -200,6 +202,7 @@ func cloneNodeEntry(n NodeEntry) NodeEntry {
 		return &v
 	}
 	cp.Enabled = cloneBool(n.Enabled)
+	cp.TCPInsecure = cloneBool(n.TCPInsecure)
 	cp.Paths = cloneInt(n.Paths)
 	cp.MTU = cloneInt(n.MTU)
 	cp.TunMTU = cloneInt(n.TunMTU)
@@ -220,17 +223,19 @@ func cloneNodeEntry(n NodeEntry) NodeEntry {
 
 func parseYAMLWithEnv(data []byte) (*yaml.Node, FileConfig, error) {
 	var doc yaml.Node
-	if len(bytes.TrimSpace(data)) == 0 {
-		doc = yaml.Node{
-			Kind:    yaml.DocumentNode,
-			Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
-		}
-		return &doc, DefaultFileConfig(), nil
-	}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&doc); err != nil && !errors.Is(err, io.EOF) {
 		return nil, FileConfig{}, err
 	}
-	ensureDocMapping(&doc)
+	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, FileConfig{}, errors.New("配置文件顶层必须是 YAML 映射，空配置请写 {}")
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return nil, FileConfig{}, errors.New("配置文件只能包含一个 YAML 文档")
+	} else if !errors.Is(err, io.EOF) {
+		return nil, FileConfig{}, err
+	}
 	expanded := cloneYAMLNode(&doc)
 	expandYAMLNode(expanded, false)
 
@@ -322,67 +327,68 @@ func (s *Store) resolveDesiredNodes() ([]desiredNode, error) {
 	seenPinned := make(map[int]string)
 
 	for idx, entry := range s.cfg.Nodes {
-		uriStr := strings.TrimSpace(entry.URI)
-		fileStr := strings.TrimSpace(entry.File)
-		if uriStr == "" && fileStr == "" {
-			return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] 必须指定 uri 或 file", idx)}
+		resolved, err := resolveNodeEntry(baseDir, idx, entry)
+		if err != nil {
+			return nil, err
 		}
-		if uriStr != "" && fileStr != "" {
-			return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] 不能同时指定 uri 和 file", idx)}
-		}
-		if entry.SocksPort != 0 && (entry.SocksPort < 1 || entry.SocksPort > 65535) {
-			return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] socks_port 必须在 1..65535 之间", idx)}
-		}
-
-		if uriStr != "" {
-			pn, err := node.ParseURI(uriStr)
-			if err != nil {
-				return nil, fmt.Errorf("nodes[%d] uri 无效: %w", idx, err)
+		for _, dn := range resolved {
+			if dn.pinnedPort == 0 {
+				continue
 			}
-			n := pn.Node
-			applyNodeEntryOverrides(&n, entry, true)
-			n.SourceKey = node.ComputeSourceKey(n)
-			n.ApplyDefaults()
-			if entry.SocksPort > 0 {
-				if prev, dup := seenPinned[entry.SocksPort]; dup {
-					return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] (%s) 与 %s 的 socks_port %d 冲突", idx, n.Name, prev, entry.SocksPort)}
-				}
-				seenPinned[entry.SocksPort] = n.Name
+			if prev, dup := seenPinned[dn.pinnedPort]; dup {
+				return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] (%s) 与 %s 的 socks_port %d 冲突", idx, dn.node.Name, prev, dn.pinnedPort)}
 			}
-			out = append(out, desiredNode{node: n, pinnedPort: entry.SocksPort})
-			continue
+			seenPinned[dn.pinnedPort] = dn.node.Name
 		}
+		out = append(out, resolved...)
+	}
+	return out, nil
+}
 
+func resolveNodeEntry(baseDir string, idx int, entry NodeEntry) ([]desiredNode, error) {
+	uriStr := strings.TrimSpace(entry.URI)
+	fileStr := strings.TrimSpace(entry.File)
+	if uriStr == "" && fileStr == "" {
+		return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] 必须指定 uri 或 file", idx)}
+	}
+	if uriStr != "" && fileStr != "" {
+		return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] 不能同时指定 uri 和 file", idx)}
+	}
+	if entry.SocksPort < 0 || entry.SocksPort > 65535 {
+		return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] socks_port 必须在 1..65535 之间", idx)}
+	}
+
+	var parsed []node.ParsedNode
+	if uriStr != "" {
+		pn, err := node.ParseURI(uriStr)
+		if err != nil {
+			return nil, fmt.Errorf("nodes[%d] uri 无效: %w", idx, err)
+		}
+		parsed = []node.ParsedNode{pn}
+	} else {
 		resolved := fileStr
-		if !filepath.IsAbs(resolved) && baseDir != "" {
+		if !filepath.IsAbs(resolved) {
 			resolved = filepath.Join(baseDir, resolved)
 		}
 		data, err := os.ReadFile(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("nodes[%d] 读取 file %s 失败: %w", idx, fileStr, err)
 		}
-		parsed, _, err := node.ParseBatch(string(data))
+		parsed, _, err = node.ParseBatch(string(data))
 		if err != nil {
 			return nil, fmt.Errorf("nodes[%d] 解析 file %s 失败: %w", idx, fileStr, err)
 		}
-		if len(parsed) > 1 && entry.SocksPort > 0 {
-			return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] file 包含多个节点时不能指定单个 socks_port", idx)}
-		}
-		for _, pn := range parsed {
-			n := pn.Node
-			applyNodeEntryOverrides(&n, entry, len(parsed) == 1)
-			n.SourceKey = node.ComputeSourceKey(n)
-			n.ApplyDefaults()
-			pinned := 0
-			if len(parsed) == 1 && entry.SocksPort > 0 {
-				if prev, dup := seenPinned[entry.SocksPort]; dup {
-					return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] (%s) 与 %s 的 socks_port %d 冲突", idx, n.Name, prev, entry.SocksPort)}
-				}
-				seenPinned[entry.SocksPort] = n.Name
-				pinned = entry.SocksPort
-			}
-			out = append(out, desiredNode{node: n, pinnedPort: pinned})
-		}
+	}
+	if len(parsed) > 1 && entry.SocksPort > 0 {
+		return nil, config.ValidationError{Msg: fmt.Sprintf("nodes[%d] file 包含多个节点时不能指定单个 socks_port", idx)}
+	}
+	out := make([]desiredNode, 0, len(parsed))
+	for _, pn := range parsed {
+		n := pn.Node
+		applyNodeEntryOverrides(&n, entry, len(parsed) == 1)
+		n.SourceKey = node.ComputeSourceKey(n)
+		n.ApplyDefaults()
+		out = append(out, desiredNode{node: n, pinnedPort: entry.SocksPort})
 	}
 	return out, nil
 }
@@ -421,22 +427,33 @@ func syncStaticNodesToDB(db *storage.DB, portAlloc *port.Allocator, settings con
 	if err != nil {
 		return fmt.Errorf("list all nodes: %w", err)
 	}
-	dynamicPorts := make(map[int]bool)
+	usedPorts := make(map[int]bool)
 	for _, n := range allNodes {
 		if n.SubscriptionID != nil {
 			if n.SocksPort > 0 {
-				dynamicPorts[n.SocksPort] = true
+				usedPorts[n.SocksPort] = true
 			}
 			if n.ControlPort > 0 {
-				dynamicPorts[n.ControlPort] = true
+				usedPorts[n.ControlPort] = true
 			}
 		}
 	}
+	claimedPinned := make(map[int]bool)
+	var pinnedPorts []int
 	for _, dn := range desired {
-		if dn.pinnedPort > 0 && dynamicPorts[dn.pinnedPort] {
+		if dn.pinnedPort == 0 {
+			continue
+		}
+		if usedPorts[dn.pinnedPort] {
 			return config.ValidationError{Msg: fmt.Sprintf("节点 %s 固定的 socks_port %d 与订阅节点端口冲突", dn.node.Name, dn.pinnedPort)}
 		}
+		claimedPinned[dn.pinnedPort] = true
+		pinnedPorts = append(pinnedPorts, dn.pinnedPort)
 	}
+	if err := portAlloc.Reserve(pinnedPorts...); err != nil {
+		return err
+	}
+	defer portAlloc.Release(pinnedPorts...)
 
 	matchedExisting := make([]int, len(desired))
 	for i := range matchedExisting {
@@ -481,7 +498,50 @@ func syncStaticNodesToDB(db *storage.DB, portAlloc *port.Allocator, settings con
 		}
 	}
 
-	// Remove stale static nodes first to free their ports.
+	// Work out which existing ports stay assigned before allocating the rest.
+	planned := make([]node.Node, len(desired))
+	for i, dn := range desired {
+		n := dn.node
+		n.SortOrder = i
+		n.SocksPort = dn.pinnedPort
+		if matchedExisting[i] >= 0 {
+			ex := existing[matchedExisting[i]]
+			n.ID = ex.ID
+			if n.SocksPort == 0 && !claimedPinned[ex.SocksPort] {
+				n.SocksPort = ex.SocksPort
+			}
+			if !claimedPinned[ex.ControlPort] {
+				n.ControlPort = ex.ControlPort
+			}
+		}
+		usedPorts[n.SocksPort] = true
+		usedPorts[n.ControlPort] = true
+		planned[i] = n
+	}
+
+	// Complete allocation before touching the node rows so exhaustion leaves existing ports intact.
+	var allocated []int
+	defer func() { portAlloc.Release(allocated...) }()
+	for i := range planned {
+		n := &planned[i]
+		needSOCKS, needControl := n.SocksPort <= 0, n.ControlPort <= 0
+		if !needSOCKS && !needControl {
+			continue
+		}
+		sp, cp, err := portAlloc.AllocateMissing(settings, usedPorts, needSOCKS, needControl)
+		if err != nil {
+			return fmt.Errorf("allocate ports for node %s: %w", n.Name, err)
+		}
+		if needSOCKS {
+			n.SocksPort = sp
+			allocated = append(allocated, sp)
+		}
+		if needControl {
+			n.ControlPort = cp
+			allocated = append(allocated, cp)
+		}
+	}
+
 	for j, ex := range existing {
 		if !usedExisting[j] {
 			if err := db.DeleteNode(ex.ID); err != nil && !errors.Is(err, storage.ErrNotFound) {
@@ -490,138 +550,30 @@ func syncStaticNodesToDB(db *storage.DB, portAlloc *port.Allocator, settings con
 		}
 	}
 
-	// Prepare final ports for matched existing nodes, checking swaps/collisions.
-	targetSocks := make([]int, len(desired))
-	claimedPinned := make(map[int]bool)
-	for i, dn := range desired {
-		if dn.pinnedPort > 0 {
-			targetSocks[i] = dn.pinnedPort
-			claimedPinned[dn.pinnedPort] = true
-		} else if matchedExisting[i] >= 0 {
-			targetSocks[i] = existing[matchedExisting[i]].SocksPort
-		}
-	}
-	// If an unpinned matched node's old port is now pinned by another desired node, reassign it below.
-	for i, dn := range desired {
-		if matchedExisting[i] >= 0 && dn.pinnedPort == 0 && claimedPinned[targetSocks[i]] {
-			targetSocks[i] = 0
-		}
-	}
-
-	// Stage all matched nodes whose socks_port is changing (or being reallocated) so N-way swaps
-	// and pinned-port displacements never trip the UNIQUE constraint on nodes.socks_port.
-	for i := range desired {
+	// Stage SOCKS port changes so swaps do not trip the UNIQUE constraint.
+	for i, n := range planned {
 		if matchedExisting[i] < 0 {
 			continue
 		}
 		ex := existing[matchedExisting[i]]
-		if targetSocks[i] != ex.SocksPort {
-			tmp := ex
-			tmp.SocksPort = -int(ex.ID) - 100000
-			if _, err := db.UpdateNode(tmp); err != nil {
+		if n.SocksPort != ex.SocksPort {
+			ex.SocksPort = -int(ex.ID) - 100000
+			if _, err := db.UpdateNode(ex); err != nil {
 				return fmt.Errorf("stage socks_port swap for node %d: %w", ex.ID, err)
 			}
 		}
 	}
 
-	// Update matched existing nodes.
-	for i, dn := range desired {
-		if matchedExisting[i] < 0 {
-			continue
-		}
-		ex := existing[matchedExisting[i]]
-		updated := dn.node
-		updated.ID = ex.ID
-		updated.SubscriptionID = nil
-		updated.SortOrder = i
-		updated.ControlPort = ex.ControlPort
-		var releasePort int
-		if targetSocks[i] > 0 {
-			updated.SocksPort = targetSocks[i]
-		} else {
-			sp, cp, err := portAlloc.AllocatePair(settings)
-			if err != nil {
-				return fmt.Errorf("reallocate port for node %s: %w", updated.Name, err)
+	for _, n := range planned {
+		if n.ID != 0 {
+			if _, err := db.UpdateNode(n); err != nil {
+				return fmt.Errorf("update static node %s: %w", n.Name, err)
 			}
-			portAlloc.Release(cp)
-			updated.SocksPort = sp
-			releasePort = sp
-		}
-		if updated.SocksPort == updated.ControlPort {
-			cp, err := allocateControlPortOnly(db, settings, map[int]bool{updated.SocksPort: true})
-			if err != nil {
-				if releasePort > 0 {
-					portAlloc.Release(releasePort)
-				}
-				return err
-			}
-			updated.ControlPort = cp
-		}
-		_, err := db.UpdateNode(updated)
-		if releasePort > 0 {
-			portAlloc.Release(releasePort)
-		}
-		if err != nil {
-			return fmt.Errorf("update static node %s: %w", updated.Name, err)
-		}
-	}
-
-	// Create new static nodes.
-	for i, dn := range desired {
-		if matchedExisting[i] >= 0 {
-			continue
-		}
-		n := dn.node
-		n.SubscriptionID = nil
-		n.SortOrder = i
-		if dn.pinnedPort > 0 {
-			usedSocks, usedCtrl, err := db.UsedPorts()
-			if err != nil {
-				return err
-			}
-			if usedSocks[dn.pinnedPort] || usedCtrl[dn.pinnedPort] {
-				return config.ValidationError{Msg: fmt.Sprintf("节点 %s 固定的 socks_port %d 已被占用", n.Name, dn.pinnedPort)}
-			}
-			cp, err := allocateControlPortOnly(db, settings, map[int]bool{dn.pinnedPort: true})
-			if err != nil {
-				return fmt.Errorf("allocate control port for pinned node %s: %w", n.Name, err)
-			}
-			n.SocksPort = dn.pinnedPort
-			n.ControlPort = cp
-			if _, err := db.CreateNode(n); err != nil {
-				return fmt.Errorf("create static node %s: %w", n.Name, err)
-			}
-			continue
-		}
-		sp, cp, err := portAlloc.AllocatePair(settings)
-		if err != nil {
-			return fmt.Errorf("allocate ports for node %s: %w", n.Name, err)
-		}
-		n.SocksPort = sp
-		n.ControlPort = cp
-		_, err = db.CreateNode(n)
-		portAlloc.Release(sp, cp)
-		if err != nil {
+		} else if _, err := db.CreateNode(n); err != nil {
 			return fmt.Errorf("create static node %s: %w", n.Name, err)
 		}
 	}
 	return nil
-}
-
-func allocateControlPortOnly(db *storage.DB, settings config.Settings, extraUsed map[int]bool) (int, error) {
-	usedSocks, usedCtrl, err := db.UsedPorts()
-	if err != nil {
-		return 0, err
-	}
-	for p := settings.ControlPortStart; p <= settings.ControlPortEnd; p++ {
-		if usedSocks[p] || usedCtrl[p] || extraUsed[p] {
-			continue
-		}
-		if port.IsPortAvailable(p, false) {
-			return p, nil
-		}
-	}
-	return 0, fmt.Errorf("控制端口区间 %d-%d 内没有可用端口", settings.ControlPortStart, settings.ControlPortEnd)
 }
 
 func syncUpstreamsToDB(db *storage.DB, upstreams []UpstreamEntry) error {
@@ -789,12 +741,9 @@ func (s *Store) SyncFromDBAndSave(db *storage.DB) error {
 	}
 
 	if s.rawDoc == nil {
-		s.rawDoc = &yaml.Node{
-			Kind:    yaml.DocumentNode,
-			Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
-		}
+		s.rawDoc = newConfigDocument()
 	}
-	root := ensureDocMapping(s.rawDoc)
+	root := s.rawDoc.Content[0]
 	s.updateAST(root, settings, staticNodes, subs, devs)
 
 	var buf bytes.Buffer
@@ -852,15 +801,15 @@ func (s *Store) updateAST(root *yaml.Node, settings config.Settings, staticNodes
 	apiM := ensureMapSection(root, "api")
 	setMapBool(apiM, "enabled", settings.APIEnabled)
 	setMapStr(apiM, "listen", settings.WebListen)
-	if settings.APISecret != "" {
-		setMapStr(apiM, "secret", settings.APISecret)
-	} else {
+	if settings.APISecret == "" {
 		deleteMapKeyIfNotEnvMatch(apiM, "secret", "")
+	} else if s.cfg.API.Secret != "" || settings.APISecret != config.APISecretFromEnv() {
+		// Never materialize an implicit environment secret on unrelated edits.
+		setMapStr(apiM, "secret", settings.APISecret)
 	}
-	if len(settings.APICORSOrigins) > 0 && !(len(settings.APICORSOrigins) == 1 && settings.APICORSOrigins[0] == "*" && !hasMapKey(apiM, "cors_origins")) {
+	// An explicit [] disables cross-origin access even when a secret is set.
+	if hasMapKey(apiM, "cors_origins") || len(settings.APICORSOrigins) != 1 || settings.APICORSOrigins[0] != "*" {
 		setMapStringSlice(apiM, "cors_origins", settings.APICORSOrigins)
-	} else if len(settings.APICORSOrigins) == 0 {
-		deleteMapKeyIfNotEnvMatch(apiM, "cors_origins", "")
 	}
 	syncScalarOpt(apiM, "external_ui", settings.APIExternalUI, "")
 	syncScalarOpt(apiM, "external_ui_url", settings.APIExternalUIURL, "")
@@ -909,69 +858,55 @@ func updateNodesSeq(root *yaml.Node, baseDir string, staticNodes []node.Node) {
 		return
 	}
 	oldSeq, _ := findMapValue(root, "nodes")
-	var oldItems []*yaml.Node
+	var sourceItems []*yaml.Node
 	if oldSeq != nil && oldSeq.Kind == yaml.SequenceNode {
-		oldItems = oldSeq.Content
+		sourceItems = oldSeq.Content
 	}
 
 	covered := make([]bool, len(staticNodes))
-	newItems := make([]*yaml.Node, 0, len(staticNodes))
+	fileItems := make(map[int]*yaml.Node)
+	oldItems := make([]*yaml.Node, 0, len(sourceItems))
 
-	// First preserve file: entries whose parsed nodes still exist in DB unchanged.
-	usedOld := make([]bool, len(oldItems))
-	for oi, item := range oldItems {
+	for oi, item := range sourceItems {
 		if item.Kind != yaml.MappingNode {
 			continue
 		}
-		fileNode, _ := findMapValue(item, "file")
-		uriNode, _ := findMapValue(item, "uri")
-		if fileNode == nil || uriNode != nil {
+		if !hasMapKey(item, "file") {
+			oldItems = append(oldItems, item)
 			continue
 		}
-		resolved := strings.TrimSpace(ExpandEnv(fileNode.Value))
-		if resolved == "" {
+		expanded := cloneYAMLNode(item)
+		expandYAMLNode(expanded, false)
+		var entry NodeEntry
+		if err := expanded.Decode(&entry); err != nil {
 			continue
 		}
-		if !filepath.IsAbs(resolved) && baseDir != "" {
-			resolved = filepath.Join(baseDir, resolved)
-		}
-		data, err := os.ReadFile(resolved)
+		resolved, err := resolveNodeEntry(baseDir, oi, entry)
 		if err != nil {
 			continue
 		}
-		parsed, _, err := node.ParseBatch(string(data))
-		if err != nil || len(parsed) == 0 {
-			continue
-		}
-		matchIdx := make([]int, 0, len(parsed))
-		allMatch := true
-		for _, pn := range parsed {
-			found := -1
-			for ni, dbn := range staticNodes {
-				if covered[ni] {
-					continue
-				}
-				if sameNodeServerParams(pn.Node, dbn) {
-					found = ni
-					break
-				}
-			}
-			if found < 0 {
-				allMatch = false
-				break
-			}
-			matchIdx = append(matchIdx, found)
-		}
-		if allMatch {
-			for _, ni := range matchIdx {
+		// A file entry expands to consecutive nodes in the order they appear in the file.
+		if start := matchFileNodes(resolved, staticNodes, covered); start >= 0 {
+			fileItems[start] = item
+			for ni := start; ni < start+len(resolved); ni++ {
 				covered[ni] = true
 			}
-			usedOld[oi] = true
-			newItems = append(newItems, item)
+			continue
+		}
+		// Reuse comments and overrides when a file entry becomes individual URI entries.
+		for _, dn := range resolved {
+			inline := cloneYAMLNode(item)
+			deleteMapKey(inline, "file")
+			if len(resolved) > 1 {
+				deleteMapKey(inline, "name")
+			}
+			setMapStr(inline, "uri", node.EncodeURI(dn.node))
+			oldItems = append(oldItems, inline)
 		}
 	}
 
 	// Match remaining staticNodes against existing uri: entries (preserving comments & ${ENV}).
+	usedOld := make([]bool, len(oldItems))
 	matchOld := make([]int, len(staticNodes))
 	for i := range matchOld {
 		matchOld[i] = -1
@@ -1012,7 +947,11 @@ func updateNodesSeq(root *yaml.Node, baseDir string, staticNodes []node.Node) {
 	}
 
 	def := node.DefaultNode()
+	newItems := make([]*yaml.Node, 0, len(staticNodes))
 	for ni, n := range staticNodes {
+		if file := fileItems[ni]; file != nil {
+			newItems = append(newItems, file)
+		}
 		if covered[ni] {
 			continue
 		}
@@ -1041,9 +980,7 @@ func updateNodesSeq(root *yaml.Node, baseDir string, staticNodes []node.Node) {
 		syncStringSliceOpt(item, "tags", n.Tags)
 		syncScalarOpt(item, "note", n.Note, "")
 		syncBoolOpt(item, "enabled", n.Enabled, def.Enabled)
-		if hasMapKey(item, "region") {
-			setMapStr(item, "region", n.Region)
-		}
+		syncScalarOpt(item, "region", n.Region, node.InferRegion(n.Name))
 		if hasMapKey(item, "paths") || n.Paths != def.Paths {
 			syncIntOpt(item, "paths", n.Paths, def.Paths)
 		}
@@ -1054,9 +991,13 @@ func updateNodesSeq(root *yaml.Node, baseDir string, staticNodes []node.Node) {
 			syncIntOpt(item, "tun_mtu", n.TunMTU, def.TunMTU)
 		}
 		syncScalarOpt(item, "tun_addr", n.TunAddr, def.TunAddr)
+		syncBoolOpt(item, "tcp_insecure", n.TCPInsecure, def.TCPInsecure)
 		syncBoolOpt(item, "fec_enabled", n.FECEnabled, def.FECEnabled)
 		syncIntOpt(item, "fec_gen", n.FECGen, def.FECGen)
 		syncIntOpt(item, "fec_min", n.FECMin, def.FECMin)
+		if n.FECTarget != def.FECTarget || hasMapKey(item, "fec_target") {
+			setMapScalar(item, "fec_target", strconv.FormatFloat(n.FECTarget, 'g', -1, 64), "!!float")
+		}
 		syncBoolOpt(item, "fec_harq", n.FECHARQ, def.FECHARQ)
 		syncBoolOpt(item, "cc_enabled", n.CCEnabled, def.CCEnabled)
 		syncBoolOpt(item, "streams_tcp", n.StreamsTCP, def.StreamsTCP)
@@ -1079,6 +1020,39 @@ func updateNodesSeq(root *yaml.Node, baseDir string, staticNodes []node.Node) {
 
 	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq", Content: newItems}
 	setMapNode(root, "nodes", seq)
+}
+
+func matchFileNodes(fileNodes []desiredNode, staticNodes []node.Node, covered []bool) int {
+	if len(fileNodes) == 0 {
+		return -1
+	}
+	for start := 0; start+len(fileNodes) <= len(staticNodes); start++ {
+		for i, dn := range fileNodes {
+			if covered[start+i] || !sameFileNode(dn, staticNodes[start+i]) {
+				break
+			}
+			if i == len(fileNodes)-1 {
+				return start
+			}
+		}
+	}
+	return -1
+}
+
+func sameFileNode(dn desiredNode, n node.Node) bool {
+	want := dn.node
+	return sameNodeServerParams(want, n) &&
+		(dn.pinnedPort == 0 || dn.pinnedPort == n.SocksPort) &&
+		want.Name == n.Name && want.CustomName == n.CustomName && want.Region == n.Region &&
+		want.GroupName == n.GroupName && slices.Equal(want.Tags, n.Tags) &&
+		want.Note == n.Note && want.Enabled == n.Enabled && want.TCPInsecure == n.TCPInsecure &&
+		want.Paths == n.Paths && want.MTU == n.MTU && want.TunMTU == n.TunMTU && want.TunAddr == n.TunAddr &&
+		want.FECEnabled == n.FECEnabled && want.FECGen == n.FECGen && want.FECMin == n.FECMin &&
+		want.FECTarget == n.FECTarget && want.FECHARQ == n.FECHARQ && want.CCEnabled == n.CCEnabled &&
+		want.StreamsTCP == n.StreamsTCP && want.StreamsUDP == n.StreamsUDP && want.Reorder == n.Reorder &&
+		want.ReorderHold == n.ReorderHold && want.ReorderDepth == n.ReorderDepth && want.Keepalive == n.Keepalive &&
+		want.PMTU == n.PMTU && want.Calibrate == n.Calibrate && want.Window == n.Window && want.Policy == n.Policy &&
+		want.MaxRate == n.MaxRate && want.ConnWindow == n.ConnWindow && want.Hop == n.Hop && want.AppsSmartDNS == n.AppsSmartDNS
 }
 
 func sameNodeURI(expandedURI string, n node.Node) bool {
@@ -1227,14 +1201,11 @@ func ExportFromDB(db *storage.DB) ([]byte, error) {
 	}
 
 	tmp := &Store{
-		cfg: DefaultFileConfig(),
-		rawDoc: &yaml.Node{
-			Kind:    yaml.DocumentNode,
-			Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
-		},
+		cfg:    DefaultFileConfig(),
+		rawDoc: newConfigDocument(),
 	}
 	tmp.cfg.Subscription.Token = settings.GlobalSubToken
-	root := ensureDocMapping(tmp.rawDoc)
+	root := tmp.rawDoc.Content[0]
 	tmp.updateAST(root, settings, staticNodes, subs, devs)
 
 	var buf bytes.Buffer
@@ -1289,6 +1260,7 @@ func RenderTemplate(opts TemplateOptions) string {
 			b.WriteString("  # secret: ${TSUBASA_API_SECRET}\n")
 		}
 	}
+	b.WriteString("  # 未设置 secret 时，跨域面板需填写准确来源，通配符无效。\n")
 	b.WriteString("  cors_origins:\n")
 	b.WriteString("    - \"*\"\n")
 	b.WriteString("  # external_ui: ./ui\n")
@@ -1434,14 +1406,11 @@ func writeAtomic0600(path string, data []byte) error {
 
 // --- AST helpers preserving comments & ${ENV} placeholders ---
 
-func ensureDocMapping(doc *yaml.Node) *yaml.Node {
-	if doc.Kind != yaml.DocumentNode {
-		doc.Kind = yaml.DocumentNode
+func newConfigDocument() *yaml.Node {
+	return &yaml.Node{
+		Kind:    yaml.DocumentNode,
+		Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}},
 	}
-	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
-	}
-	return doc.Content[0]
 }
 
 func cloneYAMLNode(n *yaml.Node) *yaml.Node {

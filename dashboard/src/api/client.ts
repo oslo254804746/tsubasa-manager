@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import type { BackendProfile } from '@/types'
 
 export const BACKENDS_STORAGE_KEY = 'tsubasa_backends'
@@ -65,9 +66,12 @@ export function getActiveBackend(): BackendProfile | null {
   return loadBackends().find((b) => b.id === id) || null
 }
 
+export const configWriteFailed = ref(false)
+
 let activeTarget: { baseUrl: string; secret: string } | null = null
 
 export function setActiveConnection(baseUrl: string, secret: string): void {
+  if (activeTarget?.baseUrl !== normalizeBaseUrl(baseUrl)) configWriteFailed.value = false
   activeTarget = {
     baseUrl: normalizeBaseUrl(baseUrl),
     secret: secret || '',
@@ -75,6 +79,7 @@ export function setActiveConnection(baseUrl: string, secret: string): void {
 }
 
 export function clearActiveConnection(): void {
+  configWriteFailed.value = false
   activeTarget = null
 }
 
@@ -135,6 +140,10 @@ export async function apiRequestWithTarget<T>(
     headers,
     credentials: 'omit',
   })
+  const persisted = resp.headers.get('X-Tsubasa-Config-Persisted')
+  if (persisted !== null && activeTarget?.baseUrl === normalizeBaseUrl(baseUrl)) {
+    configWriteFailed.value = persisted === 'false'
+  }
   if (options.notifyUnauthorized && resp.status === 401 && !path.startsWith('/auth/')) {
     onUnauthorized?.()
   }

@@ -31,6 +31,7 @@ type TLSOptions struct {
 	SNI         string
 	PublishHost string
 	CertDir     string // e.g. data/certs
+	ReadOnly    bool   // Reuse an existing certificate without generating or replacing files.
 }
 
 // LoadOrGenerateTLSConfig returns a TLS config (MinVersion TLS 1.2) and the leaf certificate's
@@ -72,7 +73,8 @@ func LoadOrGenerateTLSConfig(opts TLSOptions) (cfg *tls.Config, fingerprintSHA25
 	certPath := filepath.Join(certDir, "server.crt")
 	keyPath := filepath.Join(certDir, "server.key")
 
-	if cert, err := loadReusableSelfSigned(certPath, keyPath, wantIPs, wantDNS); err == nil {
+	cert, err := loadReusableSelfSigned(certPath, keyPath, wantIPs, wantDNS)
+	if err == nil {
 		fp, fpErr := certFingerprintSHA256(&cert)
 		if fpErr != nil {
 			return nil, "", fpErr
@@ -81,6 +83,9 @@ func LoadOrGenerateTLSConfig(opts TLSOptions) (cfg *tls.Config, fingerprintSHA25
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,
 		}, fp, nil
+	}
+	if opts.ReadOnly {
+		return nil, "", err
 	}
 
 	cert, fp, err := generateAndPersistSelfSigned(certPath, keyPath, opts, wantIPs, wantDNS)

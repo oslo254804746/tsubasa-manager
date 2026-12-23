@@ -180,6 +180,8 @@ nodes:
 }
 
 func TestValidationPublicModeAndNonLoopbackAPI(t *testing.T) {
+	t.Setenv("TSUBASA_API_SECRET", "")
+	t.Setenv("TSUBASA_MANAGER_PASSWORD", "")
 	db, pa, dir := openTestDB(t)
 
 	// 1. Public mode without users must fail.
@@ -564,5 +566,41 @@ nodes:
 	}
 	if ports["A"] != 24802 || ports["B"] != 24801 {
 		t.Fatalf("ports did not swap cleanly: %v", ports)
+	}
+}
+
+func TestAPISecretResolvedBeforeValidation(t *testing.T) {
+	db, pa, dir := openTestDB(t)
+	path := filepath.Join(dir, "manager.yaml")
+	t.Setenv("TSUBASA_MANAGER_PASSWORD", "legacy-value")
+	for _, tc := range []struct{ yaml, env, want string }{
+		{"", "", "legacy-value"},
+		{"", "current-value", "current-value"},
+		{"  secret: explicit-value\n", "current-value", "explicit-value"},
+	} {
+		t.Setenv("TSUBASA_API_SECRET", tc.env)
+		if err := os.WriteFile(path, []byte("api:\n  listen: 0.0.0.0:18080\n"+tc.yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, _, err := appconfig.LoadOrDefault(path, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ApplyToDB(db, pa); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := db.LoadAPISecret(); err != nil || got != tc.want {
+			t.Fatalf("unexpected API secret precedence: %v", err)
+		}
+		if err := store.SyncFromDBAndSave(db); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "legacy-value") || strings.Contains(string(data), "current-value") {
+			t.Fatal("implicit environment secret was written to YAML")
+		}
 	}
 }

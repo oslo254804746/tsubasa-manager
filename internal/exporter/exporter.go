@@ -56,14 +56,14 @@ type clashGroup struct {
 }
 
 type clashConfig struct {
-	MixedPort   int                       `yaml:"mixed-port,omitempty"`
-	AllowLAN    bool                      `yaml:"allow-lan"`
-	Mode        string                    `yaml:"mode"`
-	LogLevel    string                    `yaml:"log-level,omitempty"`
-	TUN         *clashTUN                 `yaml:"tun,omitempty"`
-	Proxies     []clashProxy              `yaml:"proxies"`
-	ProxyGroups []clashGroup              `yaml:"proxy-groups"`
-	Rules       []string                  `yaml:"rules"`
+	MixedPort   int          `yaml:"mixed-port,omitempty"`
+	AllowLAN    bool         `yaml:"allow-lan"`
+	Mode        string       `yaml:"mode"`
+	LogLevel    string       `yaml:"log-level,omitempty"`
+	TUN         *clashTUN    `yaml:"tun,omitempty"`
+	Proxies     []clashProxy `yaml:"proxies"`
+	ProxyGroups []clashGroup `yaml:"proxy-groups"`
+	Rules       []string     `yaml:"rules"`
 }
 
 type clashTUN struct {
@@ -489,7 +489,10 @@ function main(config) {
 // Verified against 2dust/v2rayNG SocksFmt.kt:
 //   - with auth: socks://<base64url(user:pass)>@host:port#<escaped_name>
 //   - without auth: socks://host:port#<escaped_name>
-func ExportV2Ray(nodes []node.Node, opts Options) string {
+func ExportV2Ray(nodes []node.Node, opts Options) (string, error) {
+	if opts.TLSEnabled {
+		return "", fmt.Errorf("v2rayNG 的 socks:// 链接无法表示网关 TLS，请使用 Mihomo 或 sing-box")
+	}
 	host := normalizeServerHost(opts.ServerHost)
 	if host == "" {
 		host = "127.0.0.1"
@@ -513,7 +516,7 @@ func ExportV2Ray(nodes []node.Node, opts Options) string {
 		}
 	}
 	raw := strings.Join(lines, "\n")
-	return base64.StdEncoding.EncodeToString([]byte(raw))
+	return base64.StdEncoding.EncodeToString([]byte(raw)), nil
 }
 
 // ExportSingBox renders a modern sing-box v1.12+/v1.14 JSON configuration.

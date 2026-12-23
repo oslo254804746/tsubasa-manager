@@ -87,7 +87,7 @@ Every metric displayed is read directly from Yamabiko's local `/status` control 
 - **Full CLI Toolkit**: Built-in `init`, `export`, `config export`, `status`, `probe`, and `version` subcommands (including one-shot migration from `v0.1` SQLite databases to YAML).
 - **Clash/Mihomo-Style External Controller API**: Stateless `api.secret` Bearer auth (loopback allowed without secret; mandatory secret on non-loopback binds), CORS + Private Network Access support, complete **[OpenAPI 3.0.3 spec](docs/openapi.yaml)**, and optional `/ui/` hosting via `api.external_ui` / `api.external_ui_url`.
 - **Public Bridge & TLS Gateway**: Supports `local`, `lan`, and `public` modes, RFC 1929 custom username/password + `yb_` Crockford Base32 keys + HTTP CONNECT Basic auth, and **TLS 1.2+** (custom cert/key or auto-generated 10-year ECDSA P-256 self-signed cert with SHA-256 fingerprint). `public` mode enforces mandatory credentials and automatically sets anti-loop bypass rules to the remote Bridge host. *Honest note:* per RFC 1928, SOCKS5 `UDP ASSOCIATE` negotiates a separate raw UDP relay socket, so UDP datagrams are not TLS/DTLS-wrapped; see [`docs/architecture.md`](docs/architecture.md).
-- **Multi-Client Subscription Export**: Clash YAML, Mihomo YAML (with `tun.route-exclude-address` and TLS fingerprint), Proxy Provider, idempotent `verge.js` extend script, v2rayNG Base64 `socks://`, and sing-box v1.12+/v1.14 JSON (`type: "http"` + `tls` when TLS is enabled).
+- **Multi-Client Subscription Export**: Clash YAML, Mihomo YAML (with `tun.route-exclude-address` and TLS fingerprint), Proxy Provider, idempotent `verge.js` extend script, v2rayNG Base64 `socks://` (only without gateway TLS), and sing-box v1.12+/v1.14 JSON (`type: "http"` + `tls` when TLS is enabled).
 - **Verified Engine & Secret Isolation**: `engine.auto_download: true` downloads and SHA-256 verifies official Yamabiko releases automatically. Node passwords and `api.secret` are encrypted at rest with AES-256-GCM; node passwords are injected strictly via `TSUBASA_PASSWORD`. Controller API and subscription tokens are strictly isolated.
 
 ---
@@ -120,7 +120,7 @@ Every metric displayed is read directly from Yamabiko's local `/status` control 
 ### 3. Optional Standard Dashboard (`dashboard/`)
 
 - **Hosted on Core (`/ui/`)**: Set `api.external_ui: ./ui` (and optionally `api.external_ui_url` pointing to the `tsubasa-dashboard.zip` release archive) in `config.yaml`, then open `http://127.0.0.1:18080/ui/`.
-- **Standalone / Multi-Backend**: Run `cd dashboard && npm ci && npm run build` (or deploy to GitHub Pages). Thanks to CORS + Private Network Access, the dashboard connects directly to local and remote backends.
+- **Standalone / Multi-Backend**: Run `cd dashboard && npm ci && npm run build` (or deploy to GitHub Pages). For cross-origin access, set `api.secret`. For passwordless loopback access, list the exact dashboard origin in `api.cors_origins`, e.g. `["http://localhost:5173"]`.
 
 ### 4. Build From Source (Pure Go Core)
 

@@ -153,7 +153,7 @@
                   @keyup.enter="submitConnect"
                 />
                 <div class="text-xs mt-1" style="color: var(--tm-text-secondary)">
-                  提示：本机回环未设置 <code>api.secret</code> 时可留空；远程或公网实例必须填写。
+                  本机同源面板可免密。跨域连接请设置 <code>api.secret</code>，或在本机后端的 <code>api.cors_origins</code> 中明确允许此面板来源。
                 </div>
               </div>
             </n-form-item>

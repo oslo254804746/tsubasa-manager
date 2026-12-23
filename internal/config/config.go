@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -103,6 +104,14 @@ func DefaultSettings() Settings {
 		ExposureMode:        ExposureLocal,
 		Exports:             []ExportRule{},
 	}
+}
+
+// APISecretFromEnv is the fallback when api.secret is unset.
+func APISecretFromEnv() string {
+	if secret := strings.TrimSpace(os.Getenv("TSUBASA_API_SECRET")); secret != "" {
+		return secret
+	}
+	return strings.TrimSpace(os.Getenv("TSUBASA_MANAGER_PASSWORD"))
 }
 
 // Normalize reconciles ExposureMode/LANEnabled and fills safe non-nil defaults.

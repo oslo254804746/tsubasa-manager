@@ -3,8 +3,10 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	_ "modernc.org/sqlite"
@@ -52,6 +54,36 @@ func Open(dbPath, keyPath string) (*DB, error) {
 		return nil, fmt.Errorf("sqlite migrate: %w", err)
 	}
 	return d, nil
+}
+
+// CopySnapshot copies a database and its master key to a private working directory.
+// SQLite includes committed WAL data while keeping the source connection read-only.
+func CopySnapshot(dbPath, keyPath, snapshotDBPath, snapshotKeyPath string) error {
+	key, err := os.ReadFile(keyPath)
+	if err != nil {
+		return fmt.Errorf("read master key: %w", err)
+	}
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	source := url.URL{
+		Scheme:   "file",
+		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(abs), "/"),
+		RawQuery: "mode=ro&_pragma=busy_timeout(5000)",
+	}
+	db, err := sql.Open("sqlite", source.String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec("VACUUM INTO ?", snapshotDBPath); err != nil {
+		return fmt.Errorf("copy SQLite snapshot: %w", err)
+	}
+	if err := os.WriteFile(snapshotKeyPath, key, 0o600); err != nil {
+		return fmt.Errorf("copy master key: %w", err)
+	}
+	return nil
 }
 
 // Close shuts down the underlying SQLite connection.

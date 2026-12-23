@@ -33,7 +33,7 @@
         <n-tab name="verge-client">Clash Verge Rev</n-tab>
         <n-tab name="mihomo-client">Mihomo</n-tab>
         <n-tab name="openclash-client">OpenClash</n-tab>
-        <n-tab name="v2ray">v2rayNG</n-tab>
+        <n-tab name="v2ray" :disabled="tlsEnabled">v2rayNG{{ tlsEnabled ? '（不支持网关 TLS）' : '' }}</n-tab>
         <n-tab name="singbox">sing-box</n-tab>
       </n-tabs>
 
@@ -128,7 +128,8 @@
             <n-button size="small" type="primary" @click="doCopy(previewContent, '配置内容')">一键复制配置</n-button>
           </div>
         </div>
-        <pre class="tm-code-block tm-scrollbar" style="max-height: 540px">{{ previewContent || '加载中...' }}</pre>
+        <n-alert v-if="previewError" type="warning">{{ previewError }}</n-alert>
+        <pre v-else class="tm-code-block tm-scrollbar" style="max-height: 540px">{{ previewContent || '加载中...' }}</pre>
 
         <template v-if="isClashFamily && clashSubMode === 'provider'">
           <div class="flex items-center justify-between pt-2 border-t" style="border-color: var(--tm-border)">
@@ -163,6 +164,7 @@ const subURL = ref('')
 const serverHost = ref('127.0.0.1')
 const tlsEnabled = ref(false)
 const tlsFingerprint = ref('')
+const previewError = ref('')
 const previewContent = ref('')
 const snippetContent = ref('')
 const qrUrl = ref('')
@@ -224,6 +226,10 @@ function onClientChange() {
 
 async function loadPreview() {
   const seq = ++qrSeq
+  previewError.value = ''
+  subURL.value = previewContent.value = snippetContent.value = ''
+  qrLoading.value = false
+  revokeQr()
   try {
     const params = new URLSearchParams({
       format: effectiveFormat.value,
@@ -245,7 +251,7 @@ async function loadPreview() {
     snippetContent.value = res.snippet
     await fetchQr(res.sub_url, seq)
   } catch (e: any) {
-    message.error(e?.message || '加载订阅预览失败')
+    if (seq === qrSeq) previewError.value = e?.message || '加载订阅预览失败'
   }
 }
 

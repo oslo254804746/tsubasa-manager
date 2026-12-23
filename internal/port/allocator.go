@@ -24,6 +24,21 @@ func NewAllocator(db *storage.DB) *Allocator {
 	}
 }
 
+// Reserve holds fixed ports while automatic allocations are in progress.
+func (a *Allocator) Reserve(ports ...int) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range ports {
+		if a.reserved[p] {
+			return fmt.Errorf("端口 %d 已预留", p)
+		}
+	}
+	for _, p := range ports {
+		a.reserved[p] = true
+	}
+	return nil
+}
+
 // AllocatePair picks one free SOCKS port and one free control port from configured ranges.
 func (a *Allocator) AllocatePair(s config.Settings) (socksPort, controlPort int, err error) {
 	a.mu.Lock()
@@ -32,17 +47,32 @@ func (a *Allocator) AllocatePair(s config.Settings) (socksPort, controlPort int,
 	if err != nil {
 		return 0, 0, err
 	}
-	socksPort, err = a.findFreeLocked(s.SocksPortStart, s.SocksPortEnd, usedSocks, usedCtrl, true)
-	if err != nil {
-		return 0, 0, fmt.Errorf("分配 SOCKS 端口失败: %w", err)
+	return a.allocateMissingLocked(s, usedSocks, usedCtrl, true, true)
+}
+
+// AllocateMissing reserves the requested ports against the ports that will remain in use after reconciliation.
+func (a *Allocator) AllocateMissing(s config.Settings, used map[int]bool, needSOCKS, needControl bool) (socksPort, controlPort int, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allocateMissingLocked(s, used, nil, needSOCKS, needControl)
+}
+
+func (a *Allocator) allocateMissingLocked(s config.Settings, usedSocks, usedCtrl map[int]bool, needSOCKS, needControl bool) (socksPort, controlPort int, err error) {
+	if needSOCKS {
+		socksPort, err = a.findFreeLocked(s.SocksPortStart, s.SocksPortEnd, usedSocks, usedCtrl, true)
+		if err != nil {
+			return 0, 0, fmt.Errorf("分配 SOCKS 端口失败: %w", err)
+		}
+		a.reserved[socksPort] = true
 	}
-	a.reserved[socksPort] = true
-	controlPort, err = a.findFreeLocked(s.ControlPortStart, s.ControlPortEnd, usedSocks, usedCtrl, false)
-	if err != nil {
-		delete(a.reserved, socksPort)
-		return 0, 0, fmt.Errorf("分配控制端口失败: %w", err)
+	if needControl {
+		controlPort, err = a.findFreeLocked(s.ControlPortStart, s.ControlPortEnd, usedSocks, usedCtrl, false)
+		if err != nil {
+			delete(a.reserved, socksPort)
+			return 0, 0, fmt.Errorf("分配控制端口失败: %w", err)
+		}
+		a.reserved[controlPort] = true
 	}
-	a.reserved[controlPort] = true
 	return socksPort, controlPort, nil
 }
 

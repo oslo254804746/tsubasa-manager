@@ -84,7 +84,7 @@
    - `api.listen` 绑定非回环地址时强制要求配置 `api.secret`，否则拒绝启动。
    - `exposure.mode: public` 强制要求至少配置一个启用且带密码/密钥的用户（拒绝零凭据开放公网代理，并禁止通过 API 禁用或删除最后一个启用用户）。
    - `public` 与 `lan` 模式下，使用全局 `sub_token` 访问 `/sub/*` **绝不会**嵌入任何用户密码。
-3. **CORS 与 Private Network Access**：`OPTIONS` 预检在鉴权前返回 `204`，按 `api.cors_origins` 回显并支持 `Access-Control-Allow-Private-Network: true`，方便 HTTPS 托管仪表盘连接本地回环后端。
+3. **CORS 与 Private Network Access**：受信任来源的 `OPTIONS` 预检在鉴权前返回 `204`，未设置 Secret 时仅接受同源或明确列出的跨域来源，按 `api.cors_origins` 回显并支持 `Access-Control-Allow-Private-Network: true`，方便 HTTPS 托管仪表盘连接本地回环后端。
 4. **TLS 传输与 RFC 1928 UDP ASSOCIATE 说明（诚实边界）**：
    - 统一网关支持自定义 `cert_file` / `key_file` 或自动生成 10 年期 **ECDSA P-256** 自签名证书（`server.crt` `0644` / `server.key` `0600`，自动包含 `127.0.0.1`、`::1`、`localhost`、`publish_host` 与 `sni` SAN，低于 24h 有效期或 SAN 变更时自动重签），强制 `TLS 1.2+` 并暴露小写 SHA-256 指纹。
    - **关于 `UDP ASSOCIATE` over TLS 的诚实说明**：按 RFC 1928 规范，SOCKS5 `UDP ASSOCIATE` 在 TCP 控制通道协商出一个**独立的裸 UDP 转发端口**。因此在 `tls.enabled: true` 时，SOCKS5 握手、RFC 1929 凭据认证、TCP `CONNECT` 数据流与 HTTP `CONNECT` 隧道均受 **TLS 加密保护**，但单独协商的 **UDP 转发数据包本身并未经 TLS 或 DTLS 加密**。

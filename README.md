@@ -87,7 +87,7 @@ Tsubasa Manager (`v0.2.0`) 是一个采用类似 Clash/Mihomo **三层解耦架�
 - **完整的 CLI 工具链**：内置 `init`、`export`、`config export`、`status`、`probe`、`version` 子命令，支持从 `v0.1` SQLite 数据库一键迁移到 YAML。
 - **Clash/Mihomo 风格 External Controller API**：采用 `api.secret` 无状态 Bearer 鉴权（回环免密、非回环强制 Secret），内置 CORS 与 Private Network Access 支持，提供完整 **[OpenAPI 3.0.3 规范](docs/openapi.yaml)**；可选通过 `api.external_ui` / `api.external_ui_url` 将 `dashboard/` 挂载于 `/ui/`，或通过独立托管多后端切换管理。
 - **公网 Bridge 与可选 TLS 代理网关**：支持 `local` / `lan` / `public` 三种暴露模式、RFC 1929 自定义用户名/密码与 `yb_` 密钥、HTTP CONNECT Basic 认证以及 **TLS 1.2+ 包装**（自有证书或自动生成 10 年期 ECDSA P-256 自签名证书与 SHA-256 指纹）。`public` 模式下强制至少启用一个用户，防回环规则自动改为绕过远程 Bridge 地址；注：依 RFC 1928 规范，`UDP ASSOCIATE` 独立 UDP 转发包本身不经 TLS/DTLS 加密，详见 [`docs/architecture.md`](docs/architecture.md)。
-- **多客户端订阅分发**：支持 Clash YAML、Mihomo YAML（含 `tun.route-exclude-address` / TLS 指纹）、Proxy Provider、幂等 Clash Verge Rev 扩展脚本（`verge.js`）、v2rayNG Base64 `socks://` 与 sing-box v1.12+/v1.14 JSON（TLS 启用时自动输出 HTTP CONNECT over TLS）。
+- **多客户端订阅分发**：支持 Clash YAML、Mihomo YAML（含 `tun.route-exclude-address` / TLS 指纹）、Proxy Provider、幂等 Clash Verge Rev 扩展脚本（`verge.js`）、v2rayNG Base64 `socks://`（仅限未启用网关 TLS 时）与 sing-box v1.12+/v1.14 JSON（TLS 启用时自动输出 HTTP CONNECT over TLS）。
 - **引擎自动校验与严格安全隔离**：支持 `engine.auto_download: true` 启动自动拉取并校验官方 Yamabiko `SHA256SUMS`；节点密码与 `api.secret` 使用 AES-256-GCM 加密存储，节点密码仅经 `TSUBASA_PASSWORD` 环境变量传入子进程；Controller API 与订阅 Token 严格隔离。
 
 ---
@@ -120,7 +120,7 @@ Tsubasa Manager (`v0.2.0`) 是一个采用类似 Clash/Mihomo **三层解耦架�
 ### 3. 可选：启用标准 Dashboard（`dashboard/`）
 
 - **挂载到核心 `/ui/`**：在 `config.yaml` 中设置 `api.external_ui: ./ui`（可同时配置 `api.external_ui_url` 指向 `tsubasa-dashboard.zip` Release 资源），访问 `http://127.0.0.1:18080/ui/` 即可。
-- **独立运行 / 多后端管理**：在 `dashboard/` 目录执行 `npm ci && npm run build` 托管静态页面（或部署到 GitHub Pages），借助核心的 CORS + Private Network Access 直接连接并切换多个本地或远程后端。
+- **独立运行 / 多后端管理**：在 `dashboard/` 目录执行 `npm ci && npm run build` 托管静态页面（或部署到 GitHub Pages），跨域连接请设置 `api.secret`。如需本机免密跨域，请在 `api.cors_origins` 中明确列出面板来源（含协议和端口），例如 `["http://localhost:5173"]`。
 
 ### 4. 从源码构建（核心零 Node.js 依赖）
 

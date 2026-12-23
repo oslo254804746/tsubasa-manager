@@ -67,6 +67,8 @@ exports:
 ./tsubasa-manager -config config.yaml -data ./data
 ```
 
+配置文件顶层需使用 YAML 映射。若要显式使用空配置，请写 `{}`。固定的 `socks_port` 会优先预留，其余节点自动分配。若通过面板修改了 `file:` 引入的节点，受影响的文件条目可能展开为独立节点，原文件保持不变。
+
 引擎解析顺序：`-engine` 参数 → `engine.path` → SQLite 已激活引擎 → 系统自动检测 → 若 `engine.auto_download: true` 则自动从 `AFK-in-RL/yamabiko` 下载并强制校验 `SHA256SUMS`。
 
 ---
@@ -99,7 +101,7 @@ exports:
 | 命令 | 说明 |
 | --- | --- |
 | `tsubasa-manager init [-o config.yaml] [--uri "..."] [--public] [--tls] [--host "..."] [--user "..."] [--password "..."] [--secret "..."] [--force]` | 生成 `config.yaml` 模板（`--public` 自动生成 `api.secret` 与默认用户密码） |
-| `tsubasa-manager export [-config config.yaml] [-data ./data] --format mihomo\|clash\|provider\|verge-js\|v2ray\|singbox [--mode local\|lan\|public] [--user alice] [--group "..."] [--inline] [-o file]` | 离线/命令行直接导出客户端配置（不指定 `-o` 输出到 stdout） |
+| `tsubasa-manager export [-config config.yaml] [-data ./data] --format mihomo\|clash\|provider\|verge-js\|v2ray\|singbox [--mode local\|lan\|public] [--user alice] [--group "..."] [--inline] [-o file]` | 在临时数据库中导出客户端配置，已有数据库仅用于读取快照。启用网关 TLS 时不支持 `v2ray`。不指定 `-o` 输出到 stdout |
 | `tsubasa-manager config export [-data ./data] [-o config.yaml]` | 从现有 SQLite 数据库导出声明式 YAML 配置（便于从 `v0.1` 迁移） |
 | `tsubasa-manager status [-config config.yaml] [-api http://127.0.0.1:18080] [-secret "..."]` | 查询运行中实例元数据、TLS 状态、引擎与节点列表 |
 | `tsubasa-manager probe [-config config.yaml] [-api http://127.0.0.1:18080] [-secret "..."] [node-id\|all]` | 触发节点 TCP HTTP + UDP ASSOCIATE 实测探测 |
@@ -145,7 +147,7 @@ exports:
    ```
    启动后访问 `http://127.0.0.1:18080/ui/`（`GET /` 自动重定向），若本机回环免密则零登录直连。也可配合 `-open-browser` 在桌面端自动打开浏览器。
 2. **独立静态部署 / 本地开发**：
-   在 `dashboard/` 目录构建静态产物，或直接托管至 GitHub Pages / Nginx；由于核心默认支持 CORS + `Access-Control-Allow-Private-Network: true`，公网 HTTPS 托管页面可直接连接本地 `http://127.0.0.1:18080` 或远程 Bridge，并在面板内保存、切换多个后端。
+   可将静态产物托管至 GitHub Pages 或 Nginx。跨域连接时请设置 `api.secret` 并在面板输入同一密钥。若本机回环后端需要免密跨域，须明确配置可信来源，例如 `api.cors_origins: ["https://dashboard.example.com"]`。通配符仅在已设置密钥时有效。
    ```bash
    cd dashboard && npm ci && npm run build
    ```
@@ -199,7 +201,7 @@ go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager.exe ./cmd/manager
 docker compose up -d --build
 ```
 
-默认将 `./data` 挂载到容器 `/data`（可同时挂载 `./config.yaml:/data/config.yaml`），可通过环境变量 `TSUBASA_API_SECRET` 预设 Controller API Secret。镜像遵循许可证边界，**不内置** Yamabiko 二进制；通过 `engine.auto_download: true` 或在面板「引擎管理」中一键校验下载即可。
+默认将 `./data` 挂载到容器 `/data`。需要面板写回时，请把配置放在挂载目录中的 `./data/config.yaml`，单文件挂载可能阻止原子替换。可通过环境变量 `TSUBASA_API_SECRET` 预设 Controller API Secret。镜像遵循许可证边界，**不内置** Yamabiko 二进制；通过 `engine.auto_download: true` 或在面板「引擎管理」中一键校验下载即可。
 
 ### 局域网共享
 

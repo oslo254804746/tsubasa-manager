@@ -98,6 +98,9 @@
         style="background: var(--tm-bg)"
         :content-style="{ padding: '20px 22px 36px', maxWidth: '1480px', margin: '0 auto' }"
       >
+        <n-alert v-if="configWriteFailed" type="warning" class="mb-4" title="变更已应用，但未写入 config.yaml">
+          重启后可能丢失本次变更。请检查配置目录的写入权限和挂载方式，再保存一次。
+        </n-alert>
         <router-view />
       </n-layout-content>
     </n-layout>
@@ -124,6 +127,7 @@ import {
   MenuOutline,
   SwapHorizontalOutline,
 } from '@vicons/ionicons5'
+import { configWriteFailed } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 
 const store = useAppStore()
