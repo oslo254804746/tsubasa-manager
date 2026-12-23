@@ -187,6 +187,12 @@ go build -trimpath -ldflags="-s -w" -o dist/tsubasa-manager.exe ./cmd/manager
 .\dist\tsubasa-manager.exe -config config.yaml -data .\data
 ```
 
+### GitHub Actions 构建与发布
+
+推送到 `dev`、`main` 或创建 PR 时，CI 会分别检查 Go 核心和 Dashboard。核心包含 Linux amd64/arm64、macOS amd64/arm64 和 Windows amd64 五个版本。面板单独打包为 `tsubasa-dashboard.zip`。
+
+推送版本标签后，Release 工作流复用 CI。两个检查均通过后，工作流校验构建产物并发布到 GitHub Releases，同时附上 `SHA256SUMS.txt`。带后缀的标签（如 `v0.2.0-rc.1`）标记为预发布，`v0.2.0` 这样的标签发布正式版。发布说明优先使用 `docs/releases/<标签>.md`，缺省时由 GitHub 生成。
+
 ---
 
 ## 6. Linux systemd、Docker 与局域网共享

@@ -2,54 +2,72 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   go-core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
         with:
-          go-version: "1.26"
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
 
-      - name: Go vet & tests
+      - name: Verify dependencies and run Go checks
         run: |
+          go mod verify
           go vet ./...
           go test -race ./...
 
-      - name: Cross-compile pure-Go binaries
+      - name: Cross-compile and verify core binaries
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           bash scripts/build-all.sh
-          cat dist/SHA256SUMS.txt
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          version=$(./tsubasa-manager-linux-amd64 version)
+          echo "$version"
+          if [[ -n "$VERSION" ]]; then
+            [[ "$version" == "tsubasa-manager $VERSION ("* ]]
+          fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tsubasa-manager-binaries
           path: dist/
+          if-no-files-found: error
 
   dashboard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: "npm"
+          cache: npm
           cache-dependency-path: dashboard/package-lock.json
 
-      - name: Build & package dashboard
+      - name: Type-check, build and verify dashboard
         run: |
           bash scripts/build-dashboard.sh
-          cat dist/SHA256SUMS.txt
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          unzip -tq tsubasa-dashboard.zip
+          unzip -p tsubasa-dashboard.zip index.html | grep -F './assets/'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tsubasa-dashboard
-          path: |
-            dist/tsubasa-dashboard.zip
-            dist/SHA256SUMS.txt
-            dashboard/dist/
+          path: dist/
+          if-no-files-found: error
